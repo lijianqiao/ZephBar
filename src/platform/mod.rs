@@ -11,6 +11,7 @@ pub mod graphics;
 pub mod hotkey;
 pub mod ime;
 pub mod tray;
+pub mod wic;
 pub mod window;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};

@@ -1,29 +1,91 @@
-//! Win32 系统剪贴板原生读写封装
+//! Win32 系统剪贴板零轮询监听、隐私防火墙、图片捕获与尽力自动粘贴
 //!
 //! 实现流程：
-//! 1. 使用 `OpenClipboard` + `EmptyClipboard` + `GlobalAlloc(GMEM_MOVEABLE)` + `SetClipboardData(CF_UNICODEXT)`
-//!    写入带结尾空字符的 UTF-16LE 文本，确保所有 Windows 程序无乱码粘贴；
-//! 2. 封装只读 `get_clipboard_text()` 读取当前剪贴板文本（供后续智能上下文感知与历史监听使用）。
+//! 1. 通过 `AddClipboardFormatListener` 注册零轮询 `WM_CLIPBOARDUPDATE` 通知；
+//! 2. 捕获前严格执行三道隐私防火墙：
+//!    - 序列号去重（跳过 ZephBar 自身回填引起的剪贴板事件）；
+//!    - 检测 Windows 官方敏感标记格式（`ExcludeClipboardContentFromMonitorProcessing`、
+//!      `CanIncludeInClipboardHistory`、`Clipboard Viewer Ignore`），命中密码管理器复制内容立即静默丢弃；
+//!    - 比对 `GetClipboardOwner` 进程名，命中用户黑名单即跳过；
+//! 3. 支持读取 `CF_UNICODETEXT` 文本、`CF_HDROP` 文件列表及 `CF_BITMAP` 图片原始 BGRA 像素；
+//! 4. 选中历史回填时先写入剪贴板（保底必成功），归还焦点至原活跃窗口后通过 `SendInput` 尽力发送 `Ctrl+V`。
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    GetDIBits, GetObjectW, HBITMAP,
+};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
+};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetForegroundWindow};
+use windows::core::{PWSTR, w};
 
 use crate::error::{ZephError, ZephResult};
+use crate::platform::wic::BgraImage;
 
+const CF_BITMAP_ID: u32 = 2;
 const CF_UNICODETEXT_ID: u32 = 13;
+const CF_HDROP_ID: u32 = 15;
 
-/// RAII 剪贴板锁守卫，确保无论早退还是失败都配对关闭剪贴板
+/// 记录上一次 ZephBar 主动写入后的剪贴板序列号，避免自身回填被重复录制
+static LAST_SELF_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 从系统剪贴板捕获到的原始载荷
+#[derive(Debug, Clone)]
+pub enum ClipboardPayload {
+    Text(String),
+    Files(Vec<String>),
+    Image(BgraImage),
+}
+
+/// 剪贴板零轮询监听守卫（Drop 时自动注销）
+pub struct ClipboardListener {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl ClipboardListener {
+    pub fn register(hwnd: HWND) -> Self {
+        // SAFETY: hwnd 为 UI 主线程持有的有效窗口。
+        let ok = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
+        Self { hwnd, active: ok }
+    }
+}
+
+impl Drop for ClipboardListener {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: 与 AddClipboardFormatListener 成对注销。
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+            self.active = false;
+        }
+    }
+}
+
 struct ClipboardOpenGuard;
 
 impl ClipboardOpenGuard {
     fn open(hwnd: Option<HWND>) -> ZephResult<Self> {
-        // 剪贴板可能被其他进程毫秒级占用，短重试 3 次以提升成功率
         for attempt in 0..3 {
-            // SAFETY: OpenClipboard 传入有效窗口句柄或 None；成功后由 Drop 关闭。
+            // SAFETY: OpenClipboard 成对由 Drop 关闭。
             if unsafe { OpenClipboard(hwnd) }.is_ok() {
                 return Ok(Self);
             }
@@ -37,46 +99,182 @@ impl ClipboardOpenGuard {
 
 impl Drop for ClipboardOpenGuard {
     fn drop(&mut self) {
-        // SAFETY: 仅在 OpenClipboard 成功后销毁。
+        // SAFETY: 与 OpenClipboard 成功调用配对。
         unsafe {
             let _ = CloseClipboard();
         }
     }
 }
 
-/// 将 UTF-8 文本以 `CF_UNICODETEXT` 格式写入系统剪贴板
+/// 将 UTF-8 文本以 `CF_UNICODETEXT` 格式写入系统剪贴板，并标记自身序列号防自捕获
 pub fn set_clipboard_text(text: &str) -> ZephResult<()> {
     let _guard = ClipboardOpenGuard::open(None)?;
-
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
-    // SAFETY: 分配可移动全局内存并写入 UTF-16 文本；SetClipboardData 成功后所有权转交系统。
+    // SAFETY: 全局内存写入后所有权移交系统剪贴板。
     unsafe {
         EmptyClipboard().map_err(|e| ZephError::Init(format!("清空剪贴板失败: {e}")))?;
         let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)?;
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
-            return Err(ZephError::Init("锁定剪贴板全局内存失败".to_string()));
+            return Err(ZephError::Init("锁定剪贴板内存失败".to_string()));
         }
         core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
         let _ = GlobalUnlock(hmem);
-
         SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)))?;
+        LAST_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
     }
-
     Ok(())
 }
 
-/// 读取当前剪贴板中的纯文本（若当前非文本格式则返回 `None`）
+/// 将文本列表以普通换行路径写入或回填（目前复用文本回填并尽力自动粘贴）
+pub fn paste_text_to_previous_window(
+    text: &str,
+    prev_hwnd: HWND,
+    auto_paste: bool,
+) -> ZephResult<()> {
+    set_clipboard_text(text)?;
+    if auto_paste && !prev_hwnd.0.is_null() {
+        // SAFETY: 归还焦点到呼出前的原前台窗口，短暂等待确保输入队列切换完毕后模拟 Ctrl+V。
+        unsafe {
+            let _ = SetForegroundWindow(prev_hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        send_ctrl_v();
+    }
+    Ok(())
+}
+
+/// 读取当前剪贴板中的纯文本
 #[allow(dead_code)]
 pub fn get_clipboard_text() -> Option<String> {
-    // SAFETY: IsClipboardFormatAvailable 为只读检查。
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) }.is_err() {
         return None;
     }
     let _guard = ClipboardOpenGuard::open(None).ok()?;
-    // SAFETY: GetClipboardData 返回系统托管句柄，读取期间不得释放并在解锁后尽快结束。
+    unsafe { read_unicode_text_locked() }
+}
+
+/// 响应 `WM_CLIPBOARDUPDATE`：严格执行三道隐私防火墙后读取剪贴板载荷
+pub fn capture_clipboard_payload(excluded_apps: &[String]) -> Option<ClipboardPayload> {
+    // 1. 序列号校验：跳过由 ZephBar 自己刚写入的剪贴板变化
+    // SAFETY: 只读查询系统剪贴板序列号。
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && seq == LAST_SELF_SEQ.load(Ordering::Acquire) {
+        return None;
+    }
+
+    // 2. 密码管理器官方敏感标记格式检查（命中任意一项即刻静默丢弃，绝不落盘、绝不打日志）
+    if has_sensitive_clipboard_marker() {
+        return None;
+    }
+
+    // 3. 进程黑名单过滤
+    if !excluded_apps.is_empty()
+        && let Some(owner_exe) = get_clipboard_owner_basename()
+    {
+        let lower = owner_exe.to_lowercase();
+        if excluded_apps.iter().any(|b| b.eq_ignore_ascii_case(&lower)) {
+            return None;
+        }
+    }
+
+    let _guard = ClipboardOpenGuard::open(None).ok()?;
+
+    // 优先判断文件列表 (CF_HDROP) -> 文本 (CF_UNICODETEXT) -> 图片 (CF_BITMAP)
+    // SAFETY: 均在持有 ClipboardOpenGuard 期间读取系统剪贴板数据并立刻拷贝到自有 Vec/String。
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok()
+            && let Some(files) = read_hdrop_files_locked()
+        {
+            return Some(ClipboardPayload::Files(files));
+        }
+
+        if IsClipboardFormatAvailable(CF_UNICODETEXT_ID).is_ok()
+            && let Some(text) = read_unicode_text_locked()
+            && !text.is_empty()
+        {
+            return Some(ClipboardPayload::Text(text));
+        }
+
+        if IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok()
+            && let Some(img) = read_bitmap_bgra_locked()
+        {
+            return Some(ClipboardPayload::Image(img));
+        }
+    }
+
+    None
+}
+
+/// 检测剪贴板中是否带有密码管理器/隐私工具约定的排除标记格式
+fn has_sensitive_clipboard_marker() -> bool {
+    let sensitive_formats = [
+        w!("ExcludeClipboardContentFromMonitorProcessing"),
+        w!("CanIncludeInClipboardHistory"),
+        w!("Clipboard Viewer Ignore"),
+    ];
+    for fmt_name in sensitive_formats {
+        // SAFETY: RegisterClipboardFormatW 注册/查询系统全局格式 ID，IsClipboardFormatAvailable 只读判断是否存在。
+        unsafe {
+            let id = RegisterClipboardFormatW(fmt_name);
+            if id != 0 && IsClipboardFormatAvailable(id).is_ok() {
+                if fmt_name == w!("CanIncludeInClipboardHistory") {
+                    // 按微软规范 CanIncludeInClipboardHistory 值为 DWORD 0 时表示禁止历史记录；为保守安全起见读值确认
+                    if let Ok(_guard) = ClipboardOpenGuard::open(None)
+                        && let Ok(handle) = GetClipboardData(id)
+                    {
+                        let ptr = GlobalLock(HGLOBAL(handle.0));
+                        if !ptr.is_null() {
+                            let val = *(ptr.cast::<u32>());
+                            let _ = GlobalUnlock(HGLOBAL(handle.0));
+                            if val == 0 {
+                                return true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn get_clipboard_owner_basename() -> Option<String> {
+    // SAFETY: 获取当前剪贴板所有者窗口并受限读取进程文件名。
+    unsafe {
+        let owner = GetClipboardOwner().ok()?;
+        if owner.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(owner, Some(&raw mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit('\\').next().map(ToOwned::to_owned)
+    }
+}
+
+unsafe fn read_unicode_text_locked() -> Option<String> {
     unsafe {
         let handle = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
         let hmem = HGLOBAL(handle.0);
@@ -94,4 +292,124 @@ pub fn get_clipboard_text() -> Option<String> {
         let _ = GlobalUnlock(hmem);
         Some(text)
     }
+}
+
+unsafe fn read_hdrop_files_locked() -> Option<Vec<String>> {
+    unsafe {
+        let handle = GetClipboardData(CF_HDROP_ID).ok()?;
+        let hdrop = HDROP(handle.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        if count == 0 {
+            return None;
+        }
+        let mut files = Vec::with_capacity(count.min(32) as usize);
+        let mut buf = [0u16; 512];
+        for i in 0..count.min(32) {
+            let len = DragQueryFileW(hdrop, i, Some(&mut buf));
+            if len > 0 {
+                files.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+        }
+        (!files.is_empty()).then_some(files)
+    }
+}
+
+unsafe fn read_bitmap_bgra_locked() -> Option<BgraImage> {
+    unsafe {
+        let handle = GetClipboardData(CF_BITMAP_ID).ok()?;
+        let hbmp = HBITMAP(handle.0);
+        let mut bmp = BITMAP::default();
+        if GetObjectW(
+            hbmp.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bmp).cast()),
+        ) == 0
+        {
+            return None;
+        }
+        if bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 8192 || bmp.bmHeight > 8192 {
+            return None;
+        }
+
+        let width = bmp.bmWidth as u32;
+        let height = bmp.bmHeight as u32;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bmp.bmWidth,
+                biHeight: -bmp.bmHeight, // top-down BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let lines = GetDIBits(
+            dc,
+            hbmp,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &raw mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+
+        if lines == 0 {
+            return None;
+        }
+        Some(BgraImage {
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+fn send_ctrl_v() {
+    let inputs = [
+        // 保险起见确保 Shift / Alt 未处于卡键状态
+        key_input(VK_SHIFT, true),
+        key_input(VK_MENU, true),
+        key_input(VK_CONTROL, false),
+        key_input(VK_V, false),
+        key_input(VK_V, true),
+        key_input(VK_CONTROL, true),
+    ];
+    // SAFETY: SendInput 传入静态大小连续 INPUT 数组；若目标窗为管理员权限，系统 UIPI 会安全忽略不报错。
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_point() -> POINT {
+    POINT::default()
 }
