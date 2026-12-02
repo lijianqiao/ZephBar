@@ -28,6 +28,9 @@ pub const CORNER_RADIUS_EXPANDED: f32 = 22.0;
 /// 独立状态微胶囊（ToastPill）逻辑尺寸
 pub const TOAST_WIDTH: f32 = 240.0;
 pub const TOAST_HEIGHT: f32 = 38.0;
+/// 可选顶部常驻极窄灵动岛（PillIdle）逻辑尺寸
+pub const PILL_IDLE_WIDTH: f32 = 148.0;
+pub const PILL_IDLE_HEIGHT: f32 = 28.0;
 /// Phase 1 最多同时展示的候选行数
 pub const MAX_VISIBLE_ROWS: usize = 5;
 /// 内嵌多行文本预览面板高度（脚本输出 / 长句翻译）

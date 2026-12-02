@@ -42,6 +42,7 @@ use crate::core::router::{
 use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
 use crate::core::translate::{OfflineDictionary, refresh_exchange_rates, translate_online};
 use crate::error::{ZephError, ZephResult};
+use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::clipboard::{
     ClipboardListener, ClipboardPayload, capture_clipboard_payload, paste_text_to_previous_window,
     set_clipboard_text,
@@ -49,15 +50,18 @@ use crate::platform::clipboard::{
 use crate::platform::fullscreen::{
     FullscreenHook, WM_APP_FULLSCREEN_CHECK, is_foreground_fullscreen,
 };
-use crate::platform::graphics::{CaretPixelPos, LiquidGlassRenderer, render_toast_layered_window};
+use crate::platform::graphics::{
+    CaretPixelPos, LiquidGlassRenderer, render_pill_idle_layered_window,
+    render_toast_layered_window,
+};
 use crate::platform::hotkey::{GlobalHotkey, HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE};
 use crate::platform::ime;
 use crate::platform::is_windows_11_or_newer;
 use crate::platform::process::ProcessOutput;
 use crate::platform::tray::{TrayAction, TrayIcon, WM_APP_TRAY};
 use crate::platform::window::{
-    QpcClock, ToastWindow, create_main_window, hide_window, position_main_on_cursor_monitor,
-    show_and_focus,
+    PillIdleWindow, QpcClock, ToastWindow, WM_APP_PILL_CLICK, create_main_window, hide_window,
+    position_main_on_cursor_monitor, show_and_focus,
 };
 use crate::storage::config::{AppConfig, ConfigStore};
 use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
@@ -179,6 +183,7 @@ struct AppContext {
     hotkey: Option<GlobalHotkey>,
     tray: Option<TrayIcon>,
     toast: Option<ToastWindow>,
+    pill_idle: Option<PillIdleWindow>,
     _clipboard_listener: Option<ClipboardListener>,
     _fullscreen_hook: Option<FullscreenHook>,
 }
@@ -225,6 +230,7 @@ impl AppContext {
             hotkey: None,
             tray: None,
             toast: None,
+            pill_idle: None,
             _clipboard_listener: None,
             _fullscreen_hook: None,
         }
@@ -280,6 +286,7 @@ impl AppContext {
 
         let _ = self.state.springs.step(1.0 / 60.0);
         self.render_now();
+        self.sync_pill_idle_visibility();
         show_and_focus(self.hwnd);
 
         let elapsed_ms = self.clock.elapsed_ms(t_start, self.clock.now());
@@ -308,6 +315,24 @@ impl AppContext {
             .files
             .update_excludes(cfg.index_exclude_dirs.clone());
         self.rates = RateTable::load_or_default(&self.paths.rates_cache_file());
+        if is_autostart_enabled() != cfg.auto_start {
+            let _ = set_autostart_enabled(cfg.auto_start);
+        }
+        self.sync_pill_idle_visibility();
+    }
+
+    fn sync_pill_idle_visibility(&mut self) {
+        let should_show = self.config_store.get().island_persistent
+            && !self.state.is_visible()
+            && !self.state.fullscreen_suppressed;
+        if let Some(pill) = &mut self.pill_idle {
+            if should_show {
+                let dpi = pill.reposition_and_show();
+                let _ = render_pill_idle_layered_window(pill.hwnd, dpi);
+            } else {
+                pill.hide();
+            }
+        }
     }
 
     fn hide_launcher(&mut self) {
@@ -322,6 +347,7 @@ impl AppContext {
         self.stop_anim_timer();
         self.kill_timer(TIMER_CARET);
         hide_window(self.hwnd);
+        self.sync_pill_idle_visibility();
         self.set_timer(TIMER_IDLE_TRIM, 3000);
     }
 
@@ -340,6 +366,7 @@ impl AppContext {
                 if let Some(hk) = &mut self.hotkey {
                     let _ = hk.resume();
                 }
+                self.sync_pill_idle_visibility();
             }
             return;
         }
@@ -362,6 +389,7 @@ impl AppContext {
         } else if let Some(hk) = &mut self.hotkey {
             let _ = hk.resume();
         }
+        self.sync_pill_idle_visibility();
     }
 
     fn apply_effect(&mut self, effect: UiEffect) {
@@ -1084,6 +1112,7 @@ pub fn run() -> ZephResult<()> {
     ctx.hotkey = Some(hotkey);
     ctx.tray = Some(tray);
     ctx.toast = ToastWindow::create().ok();
+    ctx.pill_idle = PillIdleWindow::create(hwnd).ok();
     ctx._clipboard_listener = Some(ClipboardListener::register(hwnd));
     ctx._fullscreen_hook = FullscreenHook::install(hwnd);
 
@@ -1252,6 +1281,7 @@ pub fn run() -> ZephResult<()> {
     });
 
     ctx.refresh_fullscreen_dnd();
+    ctx.sync_pill_idle_visibility();
     if !ctx.state.fullscreen_suppressed {
         ctx.show_toast("ZephBar 已就绪 · Alt + Space");
     }
@@ -1323,6 +1353,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_TRAY => {
             ctx.on_tray_event(lparam);
+            LRESULT(0)
+        }
+        WM_APP_PILL_CLICK => {
+            ctx.open_launcher(false);
             LRESULT(0)
         }
         WM_ACTIVATE => {

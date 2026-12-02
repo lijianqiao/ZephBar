@@ -23,19 +23,27 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, LoadCursorW, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_NCCREATE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::error::ZephResult;
-use crate::ui::layout::{TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH};
+use crate::ui::layout::{
+    PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT,
+    WINDOW_LOGICAL_WIDTH,
+};
 
 const MAIN_CLASS_NAME: PCWSTR = w!("ZephBar_MainWindow");
 const TOAST_CLASS_NAME: PCWSTR = w!("ZephBar_ToastPill");
+const PILL_CLASS_NAME: PCWSTR = w!("ZephBar_PillIdle");
+
+/// 点击常驻灵动岛胶囊时向主窗口投递的自定义消息
+pub const WM_APP_PILL_CLICK: u32 = 0x8000 + 0x22;
 
 /// 启用每显示器高 DPI V2 感知（需在创建任何窗口前调用）
 pub fn enable_per_monitor_dpi_v2() {
@@ -207,12 +215,127 @@ unsafe extern "system" fn toast_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// 可选顶部极窄常驻灵动岛窗口（静态停靠在主屏顶部居中，单击唤醒主交互栏）
+pub struct PillIdleWindow {
+    pub hwnd: HWND,
+    pub dpi: u32,
+}
+
+impl PillIdleWindow {
+    pub fn create(owner_hwnd: HWND) -> ZephResult<Self> {
+        // SAFETY: 创建极轻独立的分层可点击微胶囊，通过 GWLP_USERDATA 持有主窗口句柄以便回传点击消息。
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(pill_wnd_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_HAND)?,
+                lpszClassName: PILL_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let (x, y, w, h, dpi) = compute_monitor_rect_at(
+                POINT { x: 0, y: 0 },
+                PILL_IDLE_WIDTH + 16.0,
+                PILL_IDLE_HEIGHT + 16.0,
+            );
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PILL_CLASS_NAME,
+                w!("ZephBar Pill"),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(instance.into()),
+                Some(owner_hwnd.0),
+            )?;
+            Ok(Self { hwnd, dpi })
+        }
+    }
+
+    pub fn reposition_and_show(&mut self) -> u32 {
+        let (x, y, w, h, dpi) = compute_monitor_rect_at(
+            POINT { x: 0, y: 0 },
+            PILL_IDLE_WIDTH + 16.0,
+            PILL_IDLE_HEIGHT + 16.0,
+        );
+        self.dpi = dpi;
+        // SAFETY: SWP_NOACTIVATE + SW_SHOWNOACTIVATE 展示常驻微胶囊，绝不抢焦点。
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        dpi
+    }
+
+    pub fn hide(&self) {
+        hide_window(self.hwnd);
+    }
+}
+
+impl Drop for PillIdleWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: 句柄由本结构创建且仅销毁一次。
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn pill_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // SAFETY: 保存主窗口句柄供后续左键点击事件转发。
+        unsafe {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+    }
+    if msg == WM_LBUTTONUP {
+        // SAFETY: GWLP_USERDATA 保存的是主窗口 HWND。
+        unsafe {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if raw != 0 {
+                let owner = HWND(raw as *mut core::ffi::c_void);
+                let _ = PostMessageW(Some(owner), WM_APP_PILL_CLICK, WPARAM(0), LPARAM(0));
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 /// 根据当前鼠标所在显示器，计算顶部居中窗口的物理坐标 `(x, y, w, h, dpi)`
 pub fn compute_cursor_monitor_rect(logical_w: f32, logical_h: f32) -> (i32, i32, i32, i32, u32) {
     let mut pt = POINT::default();
-    // SAFETY: 只读获取鼠标屏幕坐标与所在显示器参数。
+    // SAFETY: 只读获取鼠标屏幕坐标。
     unsafe {
         let _ = GetCursorPos(&mut pt);
+    }
+    compute_monitor_rect_at(pt, logical_w, logical_h)
+}
+
+/// 根据指定屏幕点所在显示器，计算顶部居中窗口的物理坐标 `(x, y, w, h, dpi)`
+pub fn compute_monitor_rect_at(
+    pt: POINT,
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32, u32) {
+    // SAFETY: 只读获取指定点所在显示器边界与有效 DPI。
+    unsafe {
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
 
         let mut dpi_x: u32 = 96;

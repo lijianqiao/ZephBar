@@ -73,8 +73,8 @@ use windows::core::{GUID, HSTRING, Interface, PCWSTR, implement, w};
 
 use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
-    IslandLayout, RectF, TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH,
-    compute_frame_layout, compute_preview_body_rect,
+    IslandLayout, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF, TOAST_HEIGHT, TOAST_WIDTH,
+    WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH, compute_frame_layout, compute_preview_body_rect,
 };
 use crate::ui::state::{IslandMode, IslandState};
 use crate::ui::theme::{ColorRgba, GlassTheme};
@@ -1119,9 +1119,49 @@ pub fn render_toast_layered_window(
     dpi: u32,
     alpha_byte: u8,
 ) -> ZephResult<()> {
+    render_layered_pill_window(
+        hwnd,
+        text,
+        dpi,
+        alpha_byte,
+        TOAST_WIDTH,
+        TOAST_HEIGHT,
+        12.0,
+        8.0,
+        13.0,
+    )
+}
+
+/// 渲染可选顶部常驻极窄灵动岛（`PillIdle`，单击展开主栏）
+pub fn render_pill_idle_layered_window(hwnd: HWND, dpi: u32) -> ZephResult<()> {
+    render_layered_pill_window(
+        hwnd,
+        "闪念 · Alt+Space",
+        dpi,
+        245,
+        PILL_IDLE_WIDTH,
+        PILL_IDLE_HEIGHT,
+        8.0,
+        6.0,
+        11.5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_layered_pill_window(
+    hwnd: HWND,
+    text: &str,
+    dpi: u32,
+    alpha_byte: u8,
+    pill_w: f32,
+    pill_h: f32,
+    pad_x: f32,
+    pad_top: f32,
+    font_size: f32,
+) -> ZephResult<()> {
     let scale = dpi as f32 / 96.0;
-    let phys_w = ((TOAST_WIDTH + 24.0) * scale).ceil() as i32;
-    let phys_h = ((TOAST_HEIGHT + 24.0) * scale).ceil() as i32;
+    let phys_w = ((pill_w + pad_x * 2.0) * scale).ceil() as i32;
+    let phys_h = ((pill_h + pad_top * 2.0) * scale).ceil() as i32;
     let theme = GlassTheme::win11_liquid_glass();
 
     // SAFETY: 在 UI 线程中创建临时内存 DC 与 32-bit DIB 位图，绘制完毕后立即释放所有 GDI 句柄。
@@ -1183,8 +1223,8 @@ pub fn render_toast_layered_window(
                 a: 0.0,
             }));
 
-            let pill = RectF::from_xywh(12.0, 8.0, TOAST_WIDTH, TOAST_HEIGHT);
-            let r = TOAST_HEIGHT * 0.5;
+            let pill = RectF::from_xywh(pad_x, pad_top, pill_w, pill_h);
+            let r = pill_h * 0.5;
 
             // 柔和外投影
             let shadow_brush = rt.CreateSolidColorBrush(
@@ -1198,7 +1238,7 @@ pub fn render_toast_layered_window(
             )?;
             rt.FillRoundedRectangle(
                 &to_rounded_rect(
-                    RectF::from_xywh(pill.left, pill.top + 4.0, pill.width(), pill.height()),
+                    RectF::from_xywh(pill.left, pill.top + 3.0, pill.width(), pill.height()),
                     r,
                 ),
                 &shadow_brush,
@@ -1218,11 +1258,11 @@ pub fn render_toast_layered_window(
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 {
-                        x: pill.left + 20.0,
+                        x: pill.left + 16.0,
                         y: pill.top + pill.height() * 0.5,
                     },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: 3.5,
+                    radiusY: 3.5,
                 },
                 &dot_brush,
             );
@@ -1231,16 +1271,16 @@ pub fn render_toast_layered_window(
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fmt = create_text_format(
                 &dwrite,
-                13.0,
+                font_size,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let text_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.text_primary), None)?;
             let wide: Vec<u16> = text.encode_utf16().collect();
             let text_rect = D2D_RECT_F {
-                left: pill.left + 34.0,
+                left: pill.left + 28.0,
                 top: pill.top,
-                right: pill.right - 16.0,
+                right: pill.right - 12.0,
                 bottom: pill.bottom,
             };
             rt.DrawText(

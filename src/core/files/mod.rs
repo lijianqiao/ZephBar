@@ -11,12 +11,14 @@
 pub mod compact_index;
 pub mod everything;
 pub mod local_walk;
+pub mod usn_client;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::core::files::everything::EverythingBackend;
 use crate::core::files::local_walk::LocalWalkBackend;
+use crate::core::files::usn_client::UsnServiceBackend;
 
 /// 文件检索过滤条件
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,15 +54,16 @@ pub struct TieredFileSearch {
 impl TieredFileSearch {
     pub fn new(index_path: PathBuf, exclude_dirs: Vec<String>) -> Self {
         let local = LocalWalkBackend::new(index_path, exclude_dirs);
-        Self {
+        let mgr = Self {
             usn_backend: RwLock::new(None),
             everything: EverythingBackend::new(),
             local,
-        }
+        };
+        mgr.attach_usn_backend(Arc::new(UsnServiceBackend::new()));
+        mgr
     }
 
     /// 供 Phase 4 挂载第 1 级自有 USN 服务客户端
-    #[allow(dead_code)]
     pub fn attach_usn_backend(&self, backend: Arc<dyn FileSearchBackend>) {
         if let Ok(mut guard) = self.usn_backend.write() {
             *guard = Some(backend);

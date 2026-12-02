@@ -67,7 +67,6 @@ pub enum IpcResponse {
 
 impl IpcRequest {
     /// 编码为 `ZIPC` 二进制帧，若超出 4096 字节上限则自动安全截断或报错
-    #[allow(dead_code)]
     pub fn encode(&self) -> ZephResult<Vec<u8>> {
         let (op, payload) = match self {
             Self::Ping => (OP_PING, Vec::new()),
@@ -187,7 +186,6 @@ impl IpcResponse {
         Ok(encode_frame(status, &payload))
     }
 
-    #[allow(dead_code)]
     pub fn decode(frame: &[u8], op_hint: u16) -> ZephResult<Self> {
         let (status, payload) = decode_frame_parts(frame, MAX_RESPONSE_FRAME_BYTES)?;
         if status != STATUS_OK {
