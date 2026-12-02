@@ -6,9 +6,11 @@
 //! 3. 所有 `unsafe` 系统与 COM 调用严格收口在本目录内，每处标注安全不变量。
 
 pub mod clipboard;
+pub mod credential;
 pub mod fullscreen;
 pub mod graphics;
 pub mod hotkey;
+pub mod http;
 pub mod ime;
 pub mod process;
 pub mod tray;

@@ -14,3 +14,4 @@ pub mod fuzzy;
 pub mod quick_note;
 pub mod router;
 pub mod scripts;
+pub mod translate;
