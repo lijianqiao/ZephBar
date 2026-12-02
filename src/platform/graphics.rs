@@ -94,7 +94,7 @@ pub struct CaretPixelPos {
 /// `IGraphicsEffectD2D1Interop` 接入 Direct2D 高斯模糊才能形成真正的液态毛玻璃。
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct GaussianBlurEffect {
-    source_name: HSTRING,
+    source: CompositionEffectSourceParameter,
     standard_deviation: f32,
 }
 
@@ -157,7 +157,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
 
     fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
         if index == 0 {
-            CompositionEffectSourceParameter::Create(&self.source_name)?.cast()
+            self.source.cast()
         } else {
             Err(E_INVALIDARG.into())
         }
@@ -1463,8 +1463,11 @@ fn create_backdrop_layer(
     blur_radius: f32,
 ) -> ZephResult<(SpriteVisual, CompositionRoundedRectangleGeometry)> {
     let host_backdrop = compositor.CreateHostBackdropBrush()?;
+    // 必须提前创建并复用同一个 CompositionEffectSourceParameter 实例：
+    // Windows Composition 的 CreateEffectFactory 会多次调用 GetSource(0) 并按指针索引同一节点。
+    let source = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?;
     let effect: IGraphicsEffect = GaussianBlurEffect {
-        source_name: HSTRING::from("backdrop"),
+        source,
         standard_deviation: blur_radius,
     }
     .into();
@@ -1690,5 +1693,37 @@ fn map_device_error(err: windows::core::Error) -> ZephError {
         ZephError::GraphicsDeviceLost
     } else {
         ZephError::Windows(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::is_windows_11_or_newer;
+    use crate::platform::window::init_dispatcher_queue;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    struct TestComGuard;
+    impl Drop for TestComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_blur_effect_factory_should_succeed_on_win11() {
+        if !is_windows_11_or_newer() {
+            return;
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let _com = TestComGuard;
+        let _dq = init_dispatcher_queue().expect("dispatcher queue");
+        let compositor = Compositor::new().expect("compositor");
+        let res = create_backdrop_layer(&compositor, 640.0, 58.0, 24.0);
+        assert!(res.is_ok(), "create_backdrop_layer failed: {:?}", res.err());
     }
 }
