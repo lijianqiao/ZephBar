@@ -213,6 +213,7 @@ pub struct LiquidGlassRenderer {
     fmt_action: IDWriteTextFormat,
 
     /// 本次是否成功启用了 Win11 原生毛玻璃（用于诊断日志与降级底色选择）
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub backdrop_active: bool,
 }
 

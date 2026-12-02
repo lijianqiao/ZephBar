@@ -14,6 +14,7 @@
 mod app;
 mod error;
 mod platform;
+mod storage;
 mod ui;
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
