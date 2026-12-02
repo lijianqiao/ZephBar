@@ -30,6 +30,8 @@ pub const TOAST_WIDTH: f32 = 240.0;
 pub const TOAST_HEIGHT: f32 = 38.0;
 /// Phase 1 最多同时展示的候选行数
 pub const MAX_VISIBLE_ROWS: usize = 5;
+/// 内嵌多行文本预览面板高度（脚本输出 / 长句翻译）
+pub const INLINE_PREVIEW_HEIGHT: f32 = 228.0;
 
 /// 逻辑像素矩形
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,6 +114,29 @@ pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> Capsul
         height: (SEARCH_BAR_HEIGHT + list_height + submenu_extra).min(max_capsule_height),
         corner_radius: CORNER_RADIUS_EXPANDED,
     }
+}
+
+/// 计算内嵌多行输出预览面板的目标尺寸
+pub fn compute_target_preview() -> CapsuleTarget {
+    let max_capsule_height = WINDOW_LOGICAL_HEIGHT - CAPSULE_TOP_MARGIN - 16.0;
+    CapsuleTarget {
+        width: CAPSULE_EXPANDED_WIDTH,
+        height: (SEARCH_BAR_HEIGHT + INLINE_PREVIEW_HEIGHT).min(max_capsule_height),
+        corner_radius: CORNER_RADIUS_EXPANDED,
+    }
+}
+
+/// 根据胶囊整体区域计算内嵌多行预览正文矩形
+pub fn compute_preview_body_rect(capsule: RectF) -> Option<RectF> {
+    if capsule.height() <= SEARCH_BAR_HEIGHT + 40.0 {
+        return None;
+    }
+    Some(RectF::new(
+        capsule.left + 20.0,
+        capsule.top + SEARCH_BAR_HEIGHT + 12.0,
+        capsule.right - 20.0,
+        capsule.bottom - 34.0,
+    ))
 }
 
 /// 根据当前弹簧插值出的宽高圆角，计算各 UI 区域矩形

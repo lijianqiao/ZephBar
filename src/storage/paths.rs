@@ -31,8 +31,10 @@ pub struct AppPaths {
     /// 本地高速缓存与索引目录（SQLite、file_index.zidx、图标、图片缓存、词典、日志）
     pub cache_data_dir: PathBuf,
     /// 固定引导配置文件路径
+    #[allow(dead_code)]
     pub bootstrap_file: PathBuf,
     /// 是否正处于便携模式（检测到 exe 同级 `portable` 哨兵文件）
+    #[allow(dead_code)]
     pub is_portable: bool,
 }
 
@@ -153,6 +155,7 @@ impl AppPaths {
 }
 
 /// 原子写入 `bootstrap.toml` 重定向指针（先写临时文件再重命名替换）
+#[allow(dead_code)]
 pub fn write_bootstrap_atomic(bootstrap_path: &Path, cfg: &BootstrapConfig) -> ZephResult<()> {
     if let Some(parent) = bootstrap_path.parent() {
         fs::create_dir_all(parent)
@@ -174,6 +177,7 @@ pub fn write_bootstrap_atomic(bootstrap_path: &Path, cfg: &BootstrapConfig) -> Z
 }
 
 /// 安全迁移目录数据：校验无嵌套与可写权限 → 逐文件复制并校验大小 → 保留原目录供回滚
+#[allow(dead_code)]
 pub fn migrate_directory(old_dir: &Path, new_dir: &Path) -> ZephResult<usize> {
     let old_norm = normalize_path(old_dir);
     let new_norm = normalize_path(new_dir);
@@ -205,6 +209,7 @@ pub fn migrate_directory(old_dir: &Path, new_dir: &Path) -> ZephResult<usize> {
     copy_dir_verified(old_dir, new_dir)
 }
 
+#[allow(dead_code)]
 fn copy_dir_verified(src: &Path, dst: &Path) -> ZephResult<usize> {
     fs::create_dir_all(dst)
         .map_err(|e| ZephError::Init(format!("创建子目录 {} 失败: {e}", dst.display())))?;
@@ -266,6 +271,7 @@ fn env_dir(key: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+#[allow(dead_code)]
 fn normalize_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()

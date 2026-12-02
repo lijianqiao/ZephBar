@@ -2,7 +2,7 @@
 //!
 //! 实现流程：
 //! 1. 解析输入框前缀触发词（`f `、`dir `、`tr `、`fy `、`cc `、`n `），转为独立 `SearchMode` 胶囊；
-//! 2. 根据当前模式并发/按需调度计算器、应用索引、三层全盘文件引擎、闪念快捕及内置指令；
+//! 2. 根据当前模式调度计算器、剪贴板历史、10 秒智能上下文建议、应用与自定义脚本、三层文件引擎与双模翻译；
 //! 3. 结合 `fuzzy_match_score` 与 SQLite Frecency 记忆进行综合排序并产出统一 `SearchItem` 列表。
 
 use std::collections::HashMap;
@@ -11,8 +11,13 @@ use std::sync::Arc;
 
 use crate::core::apps::{AppEntry, AppLaunchTarget};
 use crate::core::calc::{RateTable, evaluate_query};
+use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::fuzzy_match_score;
+use crate::core::scripts::{ScriptEntry, ScriptMode};
+use crate::core::translate::OfflineDictionary;
+use crate::storage::db::{ClipKind, ClipRecord};
+use crate::ui::theme::ColorRgba;
 
 /// 搜索模式（对应输入框左侧前缀胶囊）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,25 @@ pub enum ItemAction {
     OpenFile(PathBuf),
     CopyText(String),
     AppendNote(String),
+    PasteClipboardItem {
+        id: i64,
+        kind: ClipKind,
+        content: String,
+        image_path: Option<PathBuf>,
+    },
+    RunScript {
+        path: PathBuf,
+        title: String,
+        ext: String,
+        mode: ScriptMode,
+        accepts_args: bool,
+        user_args: Option<String>,
+        confirm: bool,
+    },
+    TriggerOnlineTranslate {
+        text: String,
+    },
+    OpenUrl(String),
     OpenSettings,
     TriggerRebuildIndex,
     OpenUserDataDir,
@@ -64,6 +88,10 @@ pub enum SubActionKind {
     RevealInExplorer(PathBuf),
     CopyPath(String),
     RunAsAdmin(PathBuf),
+    TogglePinClipboard(i64),
+    DeleteClipboard(i64),
+    ClearUnpinnedClipboard,
+    ShowPreview { title: String, text: String },
 }
 
 /// 统一呈现在灵动岛候选列表中的搜索结果
@@ -74,6 +102,8 @@ pub struct SearchItem {
     pub subtitle: String,
     pub tag: String,
     pub score: i32,
+    pub color_rgba: Option<ColorRgba>,
+    pub pinned: bool,
     pub action: ItemAction,
     pub sub_actions: Vec<SubActionItem>,
 }
@@ -100,7 +130,12 @@ pub fn parse_prefix(raw: &str) -> Option<(SearchMode, &str)> {
 /// 搜索上下文引用包（避免传递过多零散参数）
 pub struct SearchContext<'a> {
     pub apps: &'a [AppEntry],
+    pub scripts: &'a [ScriptEntry],
     pub files: Option<&'a Arc<TieredFileSearch>>,
+    pub clipboard_items: &'a [ClipRecord],
+    pub recent_context: Option<&'a ContextSuggestion>,
+    pub offline_dict: Option<&'a Arc<OfflineDictionary>>,
+    pub online_translation: Option<(&'a str, &'a str)>,
     pub frecency: &'a HashMap<String, i32>,
     pub rem_base_px: f32,
     pub rates: &'a RateTable,
@@ -109,12 +144,6 @@ pub struct SearchContext<'a> {
 
 /// 执行一轮搜索（供 Search Worker 或单元测试调用）
 pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec<SearchItem> {
-    let apps = ctx.apps;
-    let files = ctx.files;
-    let frecency = ctx.frecency;
-    let rem_base_px = ctx.rem_base_px;
-    let rates = ctx.rates;
-    let limit = ctx.limit;
     let trimmed = query.trim();
 
     match mode {
@@ -130,6 +159,8 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
                 subtitle: "回车带时间戳追加写入本地 Markdown 笔记".to_string(),
                 tag: "闪念".to_string(),
                 score: 2000,
+                color_rgba: None,
+                pinned: false,
                 action: if trimmed.is_empty() {
                     ItemAction::None
                 } else {
@@ -147,43 +178,39 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
             } else {
                 FileFilter::DirsOnly
             };
-            return query_file_items(files, trimmed, filter, frecency, limit);
+            return query_file_items(ctx.files, trimmed, filter, ctx.frecency, ctx.limit);
         }
         SearchMode::Translate => {
-            // Phase 3 接入离线/在线双模翻译；Phase 2 先占位提示
-            if trimmed.is_empty() {
-                return Vec::new();
-            }
-            return vec![SearchItem {
-                id: "tr:pending".to_string(),
-                title: trimmed.to_string(),
-                subtitle: "翻译引擎将在下一阶段接入".to_string(),
-                tag: "翻译".to_string(),
-                score: 900,
-                action: ItemAction::CopyText(trimmed.to_string()),
-                sub_actions: Vec::new(),
-            }];
+            return query_translate_items(
+                trimmed,
+                ctx.offline_dict,
+                ctx.online_translation,
+                ctx.limit,
+            );
         }
         SearchMode::Clipboard => {
-            return Vec::new();
+            return query_clipboard_items(trimmed, ctx.clipboard_items, ctx.limit);
         }
         SearchMode::Global => {}
     }
 
+    // 全局空态：若有最近 10 秒剪贴板智能上下文建议，立即呈现顶置快捷卡片
     if trimmed.is_empty() {
-        return Vec::new();
+        return build_recent_context_items(ctx.recent_context, ctx.offline_dict);
     }
 
     let mut results: Vec<SearchItem> = Vec::new();
 
     // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶）
-    if let Some(calc_out) = evaluate_query(trimmed, rem_base_px, rates) {
+    if let Some(calc_out) = evaluate_query(trimmed, ctx.rem_base_px, ctx.rates) {
         results.push(SearchItem {
             id: "calc:result".to_string(),
             title: calc_out.formatted.clone(),
             subtitle: calc_out.subtitle,
             tag: "计算".to_string(),
             score: 5000,
+            color_rgba: None,
+            pinned: false,
             action: ItemAction::CopyText(calc_out.formatted),
             sub_actions: Vec::new(),
         });
@@ -192,10 +219,13 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
     // 2. 内置系统命令（settings / reindex / data）
     append_builtin_commands(trimmed, &mut results);
 
-    // 3. 本地应用索引（拼音首字母 + 模糊匹配 + Frecency 加权）
-    for app in apps {
+    // 3. 自定义小脚本匹配（支持 "关键字 参数" 传参）
+    append_script_items(trimmed, ctx.scripts, ctx.frecency, &mut results);
+
+    // 4. 本地应用索引（拼音首字母 + 模糊匹配 + Frecency 加权）
+    for app in ctx.apps {
         if let Some(base_score) = fuzzy_match_score(trimmed, &app.name) {
-            let bonus = frecency.get(&app.id).copied().unwrap_or(0);
+            let bonus = ctx.frecency.get(&app.id).copied().unwrap_or(0);
             let sub_actions = match &app.launch {
                 AppLaunchTarget::Path(p) => vec![
                     SubActionItem {
@@ -227,21 +257,410 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
                 subtitle: app.subtitle.clone(),
                 tag: "应用".to_string(),
                 score: base_score + bonus + 120,
+                color_rgba: None,
+                pinned: false,
                 action: ItemAction::LaunchApp(app.launch.clone()),
                 sub_actions,
             });
         }
     }
 
-    // 4. 全盘文件秒搜补充（当输入至少 2 个字符或包含扩展名点号时，避免单字母噪点过多）
+    // 5. 全盘文件秒搜补充（当输入至少 2 个字符或包含扩展名点号时，避免单字母噪点过多）
     if trimmed.chars().count() >= 2 || trimmed.contains('.') {
-        let file_hits = query_file_items(files, trimmed, FileFilter::All, frecency, 8);
+        let file_hits = query_file_items(ctx.files, trimmed, FileFilter::All, ctx.frecency, 8);
         results.extend(file_hits);
     }
 
+    // 6. 离线词典低优先兜底：仅当输入为纯英文单词且本地应用/脚本/文件均无高分匹配时追加
+    let has_high_local_hit = results.iter().any(|r| r.score >= 700);
+    if !has_high_local_hit
+        && is_ascii_english_word(trimmed)
+        && let Some(dict) = ctx.offline_dict
+    {
+        for entry in dict.lookup(trimmed, 2) {
+            let formatted = if entry.phonetic.is_empty() {
+                format!("{} — {}", entry.word, entry.meaning)
+            } else {
+                format!("{} {} — {}", entry.word, entry.phonetic, entry.meaning)
+            };
+            results.push(SearchItem {
+                id: format!("dict:{}", entry.word),
+                title: entry.meaning.clone(),
+                subtitle: format!("{} {}", entry.word, entry.phonetic)
+                    .trim()
+                    .to_string(),
+                tag: "词典".to_string(),
+                score: 360,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::CopyText(formatted.clone()),
+                sub_actions: vec![SubActionItem {
+                    label: "展开详情".to_string(),
+                    action: SubActionKind::ShowPreview {
+                        title: entry.word,
+                        text: formatted,
+                    },
+                }],
+            });
+        }
+    }
+
     results.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
-    results.truncate(limit);
+    results.truncate(ctx.limit);
     results
+}
+
+fn is_ascii_english_word(s: &str) -> bool {
+    s.len() >= 2
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+}
+
+fn build_recent_context_items(
+    suggestion: Option<&ContextSuggestion>,
+    offline_dict: Option<&Arc<OfflineDictionary>>,
+) -> Vec<SearchItem> {
+    let Some(ctx) = suggestion else {
+        return Vec::new();
+    };
+    match ctx {
+        ContextSuggestion::MathResult { expr, result } => vec![SearchItem {
+            id: "ctx:math".to_string(),
+            title: format!("{expr} = {result}"),
+            subtitle: "检测到 10 秒内复制的计算表达式 · 回车复制结果".to_string(),
+            tag: "推荐".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(result.clone()),
+            sub_actions: Vec::new(),
+        }],
+        ContextSuggestion::Url(url) => vec![SearchItem {
+            id: "ctx:url".to_string(),
+            title: format!("在浏览器打开：{url}"),
+            subtitle: "检测到 10 秒内复制的链接 · 回车直接访问".to_string(),
+            tag: "推荐".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::OpenUrl(url.clone()),
+            sub_actions: vec![SubActionItem {
+                label: "复制链接".to_string(),
+                action: SubActionKind::CopyPath(url.clone()),
+            }],
+        }],
+        ContextSuggestion::EnglishWord(word) => {
+            let mut out = Vec::new();
+            if let Some(dict) = offline_dict
+                && let Some(hit) = dict.lookup(word, 1).into_iter().next()
+            {
+                let summary = format!("{} {} — {}", hit.word, hit.phonetic, hit.meaning);
+                out.push(SearchItem {
+                    id: format!("ctx:dict:{}", hit.word),
+                    title: hit.meaning.clone(),
+                    subtitle: format!("刚复制单词 {} {}", hit.word, hit.phonetic)
+                        .trim()
+                        .to_string(),
+                    tag: "词典".to_string(),
+                    score: 3000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(summary),
+                    sub_actions: Vec::new(),
+                });
+            }
+            out.push(SearchItem {
+                id: format!("ctx:tr:{word}"),
+                title: format!("在线翻译单词：{word}"),
+                subtitle: "检测到 10 秒内复制的英文单词 · 回车发起在线翻译".to_string(),
+                tag: "推荐".to_string(),
+                score: 2900,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::TriggerOnlineTranslate { text: word.clone() },
+                sub_actions: Vec::new(),
+            });
+            out
+        }
+    }
+}
+
+fn query_clipboard_items(query: &str, items: &[ClipRecord], limit: usize) -> Vec<SearchItem> {
+    let mut scored: Vec<(i32, usize, &ClipRecord)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rec)| {
+            if query.is_empty() {
+                let s = if rec.pinned { 2000 } else { 1000 } - idx as i32;
+                return Some((s, idx, rec));
+            }
+            let haystack = rec.text_content.as_deref().unwrap_or(&rec.preview_text);
+            let s = fuzzy_match_score(query, &rec.preview_text)
+                .or_else(|| fuzzy_match_score(query, haystack))?;
+            let pin_bonus = if rec.pinned { 300 } else { 0 };
+            Some((s + pin_bonus, idx, rec))
+        })
+        .collect();
+
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(limit);
+
+    scored
+        .into_iter()
+        .map(|(score, _, rec)| {
+            let color_rgba = rec
+                .color_hex
+                .as_deref()
+                .and_then(parse_hex_color)
+                .map(|(_, c)| c);
+            let kind_tag = match rec.kind {
+                ClipKind::Text => "文本",
+                ClipKind::Color => "颜色",
+                ClipKind::Files => "文件",
+                ClipKind::Image => "图片",
+            };
+            let content = rec
+                .text_content
+                .clone()
+                .unwrap_or_else(|| rec.preview_text.clone());
+            let image_path = rec.image_path.as_ref().map(PathBuf::from);
+            let subtitle = match rec.kind {
+                ClipKind::Image => {
+                    if let Some(p) = &rec.image_path {
+                        format!("图片缩略图 · {p}")
+                    } else {
+                        "图片剪贴板记录".to_string()
+                    }
+                }
+                ClipKind::Color => format!(
+                    "颜色色值 {} · 回车自动粘贴",
+                    rec.color_hex.as_deref().unwrap_or("")
+                ),
+                ClipKind::Files => "文件列表 · 回车复制".to_string(),
+                ClipKind::Text => {
+                    let chars = content.chars().count();
+                    if rec.pinned {
+                        format!("已置顶 · {chars} 字符 · 回车自动粘贴")
+                    } else {
+                        format!("{chars} 字符 · 回车自动粘贴")
+                    }
+                }
+            };
+
+            let mut sub_actions = vec![
+                SubActionItem {
+                    label: if rec.pinned {
+                        "取消置顶".into()
+                    } else {
+                        "置顶".into()
+                    },
+                    action: SubActionKind::TogglePinClipboard(rec.id),
+                },
+                SubActionItem {
+                    label: "删除条目".to_string(),
+                    action: SubActionKind::DeleteClipboard(rec.id),
+                },
+                SubActionItem {
+                    label: "清空未置顶".to_string(),
+                    action: SubActionKind::ClearUnpinnedClipboard,
+                },
+            ];
+            if rec.kind == ClipKind::Text || rec.kind == ClipKind::Color {
+                sub_actions.insert(
+                    0,
+                    SubActionItem {
+                        label: "全文预览".to_string(),
+                        action: SubActionKind::ShowPreview {
+                            title: "剪贴板全文预览".to_string(),
+                            text: content.clone(),
+                        },
+                    },
+                );
+            }
+
+            SearchItem {
+                id: format!("clip:{}", rec.id),
+                title: rec.preview_text.clone(),
+                subtitle,
+                tag: kind_tag.to_string(),
+                score,
+                color_rgba,
+                pinned: rec.pinned,
+                action: ItemAction::PasteClipboardItem {
+                    id: rec.id,
+                    kind: rec.kind,
+                    content,
+                    image_path,
+                },
+                sub_actions,
+            }
+        })
+        .collect()
+}
+
+fn query_translate_items(
+    query: &str,
+    offline_dict: Option<&Arc<OfflineDictionary>>,
+    online_translation: Option<(&str, &str)>,
+    limit: usize,
+) -> Vec<SearchItem> {
+    if query.is_empty() {
+        return vec![SearchItem {
+            id: "tr:hint".to_string(),
+            title: "输入英文单词或长句，自动离线秒查与在线翻译".to_string(),
+            subtitle: "单词即时查内置 ZDCT 词典，长句停顿 300ms 自动在线翻译".to_string(),
+            tag: "翻译".to_string(),
+            score: 1000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::None,
+            sub_actions: Vec::new(),
+        }];
+    }
+
+    let mut out = Vec::new();
+    if let Some((src, translated)) = online_translation
+        && src == query
+    {
+        out.push(SearchItem {
+            id: "tr:online_ready".to_string(),
+            title: translated.to_string(),
+            subtitle: "在线翻译结果 · 回车复制 · Tab 展开完整预览".to_string(),
+            tag: "在线".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(translated.to_string()),
+            sub_actions: vec![SubActionItem {
+                label: "展开完整译文".to_string(),
+                action: SubActionKind::ShowPreview {
+                    title: format!("翻译结果：{query}"),
+                    text: translated.to_string(),
+                },
+            }],
+        });
+    } else {
+        out.push(SearchItem {
+            id: "tr:online_trigger".to_string(),
+            title: format!("在线翻译：{query}"),
+            subtitle: "停顿 300ms 自动请求，或按回车立即发起在线翻译".to_string(),
+            tag: "在线".to_string(),
+            score: 2000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::TriggerOnlineTranslate {
+                text: query.to_string(),
+            },
+            sub_actions: Vec::new(),
+        });
+    }
+
+    if let Some(dict) = offline_dict {
+        for entry in dict.lookup(query, 3) {
+            let formatted = if entry.phonetic.is_empty() {
+                format!("{} — {}", entry.word, entry.meaning)
+            } else {
+                format!("{} {} — {}", entry.word, entry.phonetic, entry.meaning)
+            };
+            out.push(SearchItem {
+                id: format!("tr:dict:{}", entry.word),
+                title: entry.meaning.clone(),
+                subtitle: format!("{} {}", entry.word, entry.phonetic)
+                    .trim()
+                    .to_string(),
+                tag: "离线".to_string(),
+                score: 1500,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::CopyText(formatted.clone()),
+                sub_actions: vec![SubActionItem {
+                    label: "展开词条".to_string(),
+                    action: SubActionKind::ShowPreview {
+                        title: entry.word,
+                        text: formatted,
+                    },
+                }],
+            });
+        }
+    }
+
+    out.truncate(limit);
+    out
+}
+
+fn append_script_items(
+    query: &str,
+    scripts: &[ScriptEntry],
+    frecency: &HashMap<String, i32>,
+    out: &mut Vec<SearchItem>,
+) {
+    let (cmd_part, arg_part) = match query.split_once(' ') {
+        Some((head, tail)) => (head.trim(), Some(tail.trim()).filter(|s| !s.is_empty())),
+        None => (query, None),
+    };
+
+    for script in scripts {
+        let match_key = if script.accepts_args && arg_part.is_some() {
+            cmd_part
+        } else {
+            query
+        };
+        let score = fuzzy_match_score(match_key, &script.keyword)
+            .into_iter()
+            .chain(fuzzy_match_score(match_key, &script.title))
+            .max();
+
+        let Some(base_score) = score else {
+            continue;
+        };
+
+        let bonus = frecency.get(&script.id).copied().unwrap_or(0);
+        let user_args = if script.accepts_args {
+            arg_part.map(str::to_string)
+        } else {
+            None
+        };
+        let mode_label = match script.mode {
+            ScriptMode::Silent => "静默执行",
+            ScriptMode::Inline => "内嵌输出",
+        };
+        let subtitle = match (&user_args, script.require_confirm) {
+            (Some(a), true) => format!("{mode_label} · 高危需确认 · 参数: {a}"),
+            (Some(a), false) => format!("{mode_label} · 参数: {a}"),
+            (None, true) => format!("{mode_label} · 执行前将进行二次确认"),
+            (None, false) => format!("{mode_label} · {}", script.path.display()),
+        };
+
+        out.push(SearchItem {
+            id: script.id.clone(),
+            title: script.title.clone(),
+            subtitle,
+            tag: "脚本".to_string(),
+            score: base_score + bonus + 140,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::RunScript {
+                path: script.path.clone(),
+                title: script.title.clone(),
+                ext: script.ext.clone(),
+                mode: script.mode,
+                accepts_args: script.accepts_args,
+                user_args,
+                confirm: script.require_confirm,
+            },
+            sub_actions: vec![
+                SubActionItem {
+                    label: "定位脚本".to_string(),
+                    action: SubActionKind::RevealInExplorer(script.path.clone()),
+                },
+                SubActionItem {
+                    label: "复制路径".to_string(),
+                    action: SubActionKind::CopyPath(script.path.display().to_string()),
+                },
+            ],
+        });
+    }
 }
 
 fn query_file_items(
@@ -292,6 +711,8 @@ fn query_file_items(
                 subtitle: m.full_path,
                 tag: if m.is_dir { "文件夹" } else { "文件" }.to_string(),
                 score,
+                color_rgba: None,
+                pinned: false,
                 action: ItemAction::OpenFile(pb),
                 sub_actions,
             }
@@ -335,6 +756,8 @@ fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
                 subtitle: subtitle.to_string(),
                 tag: "指令".to_string(),
                 score: s + 80,
+                color_rgba: None,
+                pinned: false,
                 action,
                 sub_actions: Vec::new(),
             });
@@ -346,6 +769,26 @@ fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
 mod tests {
     use super::*;
 
+    fn base_ctx<'a>(
+        apps: &'a [AppEntry],
+        rates: &'a RateTable,
+        frecency: &'a HashMap<String, i32>,
+    ) -> SearchContext<'a> {
+        SearchContext {
+            apps,
+            scripts: &[],
+            files: None,
+            clipboard_items: &[],
+            recent_context: None,
+            offline_dict: None,
+            online_translation: None,
+            frecency,
+            rem_base_px: 16.0,
+            rates,
+            limit: 8,
+        }
+    }
+
     #[test]
     fn parse_prefix_should_detect_registered_modes() {
         assert_eq!(parse_prefix("f 报告"), Some((SearchMode::Files, "报告")));
@@ -354,6 +797,7 @@ mod tests {
             parse_prefix("n 三点开会"),
             Some((SearchMode::QuickNote, "三点开会"))
         );
+        assert_eq!(parse_prefix("cc #ff"), Some((SearchMode::Clipboard, "#ff")));
         assert_eq!(parse_prefix("hello"), None);
     }
 
@@ -374,32 +818,104 @@ mod tests {
             },
         ];
         let rates = RateTable::default();
+        let empty_frec = HashMap::new();
 
         // 计算表达式必置顶
-        let calc_ctx = SearchContext {
-            apps: &apps,
-            files: None,
-            frecency: &HashMap::new(),
-            rem_base_px: 16.0,
-            rates: &rates,
-            limit: 8,
-        };
+        let calc_ctx = base_ctx(&apps, &rates, &empty_frec);
         let calc_hits = run_search(SearchMode::Global, "12 + 30", &calc_ctx);
         assert_eq!(calc_hits[0].tag, "计算");
         assert_eq!(calc_hits[0].title, "42");
 
-        // Frecency 加权提升“微信开发者工具”或“微信”排序
+        // Frecency 加权提升“微信开发者工具”排序
         let mut frec = HashMap::new();
         frec.insert("app:wxdevtools".to_string(), 400);
-        let frec_ctx = SearchContext {
-            apps: &apps,
-            files: None,
-            frecency: &frec,
-            rem_base_px: 16.0,
-            rates: &rates,
-            limit: 8,
-        };
+        let frec_ctx = base_ctx(&apps, &rates, &frec);
         let hits = run_search(SearchMode::Global, "wx", &frec_ctx);
         assert_eq!(hits[0].id, "app:wxdevtools");
+    }
+
+    #[test]
+    fn clipboard_mode_and_context_suggestions_should_work() {
+        let rates = RateTable::default();
+        let empty_frec = HashMap::new();
+        let clips = vec![
+            ClipRecord {
+                id: 1,
+                kind: ClipKind::Color,
+                content_hash: "h1".into(),
+                text_content: Some("#3B82F6".into()),
+                preview_text: "#3B82F6".into(),
+                image_path: None,
+                image_bytes: 0,
+                color_hex: Some("#3B82F6".into()),
+                pinned: false,
+                created_at: 10,
+                updated_at: 10,
+            },
+            ClipRecord {
+                id: 2,
+                kind: ClipKind::Text,
+                content_hash: "h2".into(),
+                text_content: Some("pinned-note".into()),
+                preview_text: "pinned-note".into(),
+                image_path: None,
+                image_bytes: 0,
+                color_hex: None,
+                pinned: true,
+                created_at: 5,
+                updated_at: 5,
+            },
+        ];
+        let mut ctx = base_ctx(&[], &rates, &empty_frec);
+        ctx.clipboard_items = &clips;
+        let res = run_search(SearchMode::Clipboard, "", &ctx);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].id, "clip:2");
+        assert!(res[0].pinned);
+        assert!(res[1].color_rgba.is_some());
+
+        let math_ctx = ContextSuggestion::MathResult {
+            expr: "19 * 4".into(),
+            result: "76".into(),
+        };
+        ctx.recent_context = Some(&math_ctx);
+        let empty_global = run_search(SearchMode::Global, "", &ctx);
+        assert_eq!(empty_global[0].tag, "推荐");
+        assert_eq!(empty_global[0].title, "19 * 4 = 76");
+    }
+
+    #[test]
+    fn scripts_and_translate_mode_should_route_correctly() {
+        let rates = RateTable::default();
+        let empty_frec = HashMap::new();
+        let scripts = vec![ScriptEntry {
+            id: "script:flush".into(),
+            keyword: "flushdns".into(),
+            title: "刷新 DNS 缓存".into(),
+            path: PathBuf::from(r"C:\scripts\flush.bat"),
+            ext: "bat".into(),
+            mode: ScriptMode::Inline,
+            accepts_args: true,
+            require_confirm: true,
+        }];
+        let mut ctx = base_ctx(&[], &rates, &empty_frec);
+        ctx.scripts = &scripts;
+
+        let hits = run_search(SearchMode::Global, "flushdns --all", &ctx);
+        assert_eq!(hits[0].tag, "脚本");
+        match &hits[0].action {
+            ItemAction::RunScript {
+                user_args, confirm, ..
+            } => {
+                assert_eq!(user_args.as_deref(), Some("--all"));
+                assert!(*confirm);
+            }
+            _ => panic!("expected RunScript"),
+        }
+
+        ctx.online_translation = Some(("hello world", "你好，世界"));
+        let tr = run_search(SearchMode::Translate, "hello world", &ctx);
+        assert_eq!(tr[0].tag, "在线");
+        assert_eq!(tr[0].title, "你好，世界");
     }
 }

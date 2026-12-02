@@ -1,13 +1,16 @@
-//! ZephBar 主应用协调器（串联 Win32 消息循环、异步 Search Worker、真实业务引擎与全屏免打扰）
+//! ZephBar 主应用协调器（串联 Win32 消息循环、异步 Search Worker、2 线程 IO 池与全屏免打扰）
 //!
 //! 实现流程：
 //! 1. 启动时解析标准/便携目录与热重载配置，打开 SQLite WAL 存储并初始化三层全盘文件引擎；
-//! 2. 派发两类轻量工作线程：
-//!    - 固定 `Search Worker`（经 `crossbeam-channel` 接收带 `generation` 编号的检索，自动跳过过期请求并 `PostMessageW` 回主线程）；
-//!    - 低优先级 `Index 初始化线程`（扫描开始菜单/UWP/PATH 应用并启动本地磁盘增量索引）；
-//! 3. UI STA 主线程专职处理热键呼出、60/120Hz 阻尼弹簧动画、IMM32 中文输入法、结果执行与全屏免打扰切换。
+//! 2. 派发轻量后台工作线程：
+//!    - 固定 `Search Worker`（接收带 `generation` 编号的检索，自动跳过过期请求并 `PostMessageW` 回主线程）；
+//!    - 固定 `2 线程 IO 池`（处理剪贴板 WIC 图片压缩/SQLite 写入与 LRU 清理、无黑框脚本执行、WinHTTP 在线翻译与汇率刷新）；
+//!    - 低优先级 `Index 初始化线程`（扫描应用、scripts/ 自定义脚本、`ZDCT` 离线词典与本地文件增量索引）；
+//! 3. UI STA 主线程专职处理双全局热键、零轮询剪贴板通知、60/120Hz 阻尼弹簧动画、IMM32 中文输入法与全屏免打扰。
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -18,37 +21,46 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER,
+    CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostMessageW,
+    PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
 use crate::core::apps::{AppEntry, launch_app, open_path, reveal_in_explorer, scan_installed_apps};
 use crate::core::calc::RateTable;
+use crate::core::clipboard_mgr::{
+    ContextSuggestion, RecentClipboardContext, persist_clipboard_payload,
+};
 use crate::core::files::TieredFileSearch;
 use crate::core::quick_note::append_quick_note;
 use crate::core::router::{
     ItemAction, SearchContext, SearchItem, SearchMode, SubActionKind, run_search,
 };
+use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
+use crate::core::translate::{OfflineDictionary, refresh_exchange_rates, translate_online};
 use crate::error::{ZephError, ZephResult};
-use crate::platform::clipboard::set_clipboard_text;
+use crate::platform::clipboard::{
+    ClipboardListener, ClipboardPayload, capture_clipboard_payload, paste_text_to_previous_window,
+    set_clipboard_text,
+};
 use crate::platform::fullscreen::{
     FullscreenHook, WM_APP_FULLSCREEN_CHECK, is_foreground_fullscreen,
 };
 use crate::platform::graphics::{CaretPixelPos, LiquidGlassRenderer, render_toast_layered_window};
-use crate::platform::hotkey::{GlobalHotkey, HOTKEY_ID_TOGGLE};
+use crate::platform::hotkey::{GlobalHotkey, HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE};
 use crate::platform::ime;
 use crate::platform::is_windows_11_or_newer;
+use crate::platform::process::ProcessOutput;
 use crate::platform::tray::{TrayAction, TrayIcon, WM_APP_TRAY};
 use crate::platform::window::{
     QpcClock, ToastWindow, create_main_window, hide_window, position_main_on_cursor_monitor,
     show_and_focus,
 };
 use crate::storage::config::{AppConfig, ConfigStore};
-use crate::storage::db::{StorageDb, now_unix_secs};
+use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
 use crate::storage::paths::AppPaths;
 use crate::ui::layout::{compute_frame_layout, hit_test_capsule};
 use crate::ui::state::{IslandMode, IslandState, UiEffect};
@@ -61,15 +73,20 @@ const TIMER_CARET: usize = 2;
 const TIMER_IDLE_TRIM: usize = 3;
 /// 定时器 ID：顶部微胶囊 1.5 秒自动收起
 const TIMER_TOAST_HIDE: usize = 4;
+/// 定时器 ID：翻译模式停顿 300ms 防抖触发在线请求
+const TIMER_TRANSLATE_DEBOUNCE: usize = 5;
 
 /// 自定义消息：Search Worker 异步检索完成
 const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
+/// 自定义消息：IO 线程池异步任务完成
+const WM_APP_IO_DONE: u32 = 0x8000 + 0x31;
 
 struct SearchRequest {
     generation: u64,
     mode: SearchMode,
     query: String,
     frecency: HashMap<String, i32>,
+    recent_context: Option<ContextSuggestion>,
     rem_base_px: f32,
     rates: RateTable,
 }
@@ -79,9 +96,64 @@ struct SearchResponse {
     items: Vec<SearchItem>,
 }
 
+enum IoTask {
+    PersistClipboard {
+        payload: ClipboardPayload,
+        max_items: usize,
+        max_days: u32,
+        max_image_mb: u64,
+    },
+    RunScript {
+        entry: ScriptEntry,
+        user_args: Option<String>,
+    },
+    TranslateOnline {
+        query: String,
+        provider: String,
+        api_url: String,
+        model: String,
+        manual: bool,
+    },
+    RefreshRates {
+        cache_path: PathBuf,
+    },
+}
+
+enum IoResult {
+    ClipboardSnapshot(Vec<ClipRecord>),
+    ScriptFinished {
+        title: String,
+        mode: ScriptMode,
+        result: ZephResult<ProcessOutput>,
+    },
+    TranslateFinished {
+        query: String,
+        manual: bool,
+        result: ZephResult<String>,
+    },
+    RatesUpdated(RateTable),
+}
+
+struct SharedSearchData {
+    apps: RwLock<Vec<AppEntry>>,
+    scripts: RwLock<Vec<ScriptEntry>>,
+    clipboard: RwLock<Vec<ClipRecord>>,
+    offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
+    online_translation: RwLock<Option<(String, String)>>,
+    files: Arc<TieredFileSearch>,
+}
+
+struct WorkerChannels {
+    search_tx: Sender<SearchRequest>,
+    search_rx: Receiver<SearchResponse>,
+    io_tx: Sender<IoTask>,
+    io_rx: Receiver<IoResult>,
+}
+
 /// 主应用运行期上下文（严格仅在 UI STA 单线程内访问）
 struct AppContext {
     hwnd: HWND,
+    prev_hwnd: HWND,
     dpi: u32,
     clock: QpcClock,
     last_anim_tick: i64,
@@ -89,20 +161,25 @@ struct AppContext {
     caret_visible: bool,
     last_caret: CaretPixelPos,
     pending_high_surrogate: Option<u16>,
+    pending_translate_query: Option<String>,
 
     paths: AppPaths,
     config_store: ConfigStore,
     db: StorageDb,
     rates: RateTable,
-    file_search: Arc<TieredFileSearch>,
+    recent_clipboard: RecentClipboardContext,
+    shared: Arc<SharedSearchData>,
     search_tx: Sender<SearchRequest>,
     search_rx: Receiver<SearchResponse>,
+    io_tx: Sender<IoTask>,
+    io_rx: Receiver<IoResult>,
 
     state: IslandState,
     renderer: Option<LiquidGlassRenderer>,
     hotkey: Option<GlobalHotkey>,
     tray: Option<TrayIcon>,
     toast: Option<ToastWindow>,
+    _clipboard_listener: Option<ClipboardListener>,
     _fullscreen_hook: Option<FullscreenHook>,
 }
 
@@ -111,9 +188,8 @@ impl AppContext {
         paths: AppPaths,
         config_store: ConfigStore,
         db: StorageDb,
-        file_search: Arc<TieredFileSearch>,
-        search_tx: Sender<SearchRequest>,
-        search_rx: Receiver<SearchResponse>,
+        shared: Arc<SharedSearchData>,
+        ch: WorkerChannels,
     ) -> Self {
         let mut state = IslandState::new();
         state.dnd_enabled = config_store.get().dnd_enabled;
@@ -121,6 +197,7 @@ impl AppContext {
 
         Self {
             hwnd: HWND::default(),
+            prev_hwnd: HWND::default(),
             dpi: 96,
             clock: QpcClock::new(),
             last_anim_tick: 0,
@@ -132,18 +209,23 @@ impl AppContext {
                 line_height: 26,
             },
             pending_high_surrogate: None,
+            pending_translate_query: None,
             paths,
             config_store,
             db,
             rates,
-            file_search,
-            search_tx,
-            search_rx,
+            recent_clipboard: RecentClipboardContext::default(),
+            shared,
+            search_tx: ch.search_tx,
+            search_rx: ch.search_rx,
+            io_tx: ch.io_tx,
+            io_rx: ch.io_rx,
             state,
             renderer: None,
             hotkey: None,
             tray: None,
             toast: None,
+            _clipboard_listener: None,
             _fullscreen_hook: None,
         }
     }
@@ -152,16 +234,27 @@ impl AppContext {
         if self.state.is_visible() {
             self.hide_launcher();
         } else {
-            self.open_launcher();
+            self.open_launcher(false);
         }
     }
 
-    fn open_launcher(&mut self) {
+    fn open_launcher(&mut self, clipboard_direct: bool) {
         let t_start = self.clock.now();
 
-        // 呼出瞬间顺带检查 config.toml 是否被外部编辑，若修改则零重启热重载
+        // 呼出前记录原本处于焦点中的外部窗口，用于剪贴板选中回填后自动归还焦点与模拟 Ctrl+V
+        // SAFETY: 读取当前前台窗口句柄。
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && fg != self.hwnd {
+            self.prev_hwnd = fg;
+        }
+
+        // 呼出瞬间检查 config.toml 是否被外部编辑，若修改则零重启热重载，并刷新 scripts/
         if let Some(updated) = self.config_store.reload_if_modified().cloned() {
             self.apply_config_hot_reload(&updated);
+        }
+        let scanned_scripts = scan_scripts(&self.paths.scripts_dir());
+        if let Ok(mut guard) = self.shared.scripts.write() {
+            *guard = scanned_scripts;
         }
 
         self.kill_timer(TIMER_IDLE_TRIM);
@@ -173,7 +266,15 @@ impl AppContext {
             }
         }
 
-        self.state.open();
+        if clipboard_direct {
+            let effect = self.state.open_clipboard_mode();
+            self.apply_effect(effect);
+        } else {
+            self.state.open();
+            let effect = self.state.on_query_changed();
+            self.apply_effect(effect);
+        }
+
         self.caret_visible = true;
         self.pending_high_surrogate = None;
 
@@ -192,7 +293,7 @@ impl AppContext {
             println!(
                 "[ZephBar] 热呼出首帧耗时: {elapsed_ms:.2} ms (DPI={}, Win11毛玻璃={backdrop}, 文件引擎={})",
                 self.dpi,
-                self.file_search.active_backend_name()
+                self.shared.files.active_backend_name()
             );
         }
         let _ = elapsed_ms;
@@ -203,7 +304,8 @@ impl AppContext {
 
     fn apply_config_hot_reload(&mut self, cfg: &AppConfig) {
         self.state.dnd_enabled = cfg.dnd_enabled;
-        self.file_search
+        self.shared
+            .files
             .update_excludes(cfg.index_exclude_dirs.clone());
         self.rates = RateTable::load_or_default(&self.paths.rates_cache_file());
     }
@@ -215,6 +317,8 @@ impl AppContext {
         ime::cancel_composition(self.hwnd);
         self.state.hide();
         self.pending_high_surrogate = None;
+        self.pending_translate_query = None;
+        self.kill_timer(TIMER_TRANSLATE_DEBOUNCE);
         self.stop_anim_timer();
         self.kill_timer(TIMER_CARET);
         hide_window(self.hwnd);
@@ -277,13 +381,31 @@ impl AppContext {
                 self.start_anim_timer();
                 self.render_now();
 
-                let frecency = self.db.load_frecency_scores(&query, now_unix_secs());
+                // 翻译模式下停顿 300ms 防抖发起在线请求
+                self.kill_timer(TIMER_TRANSLATE_DEBOUNCE);
+                if mode == SearchMode::Translate && query.trim().chars().count() >= 2 {
+                    self.pending_translate_query = Some(query.trim().to_string());
+                    self.set_timer(TIMER_TRANSLATE_DEBOUNCE, 300);
+                } else {
+                    self.pending_translate_query = None;
+                }
+
+                let now_ts = now_unix_secs();
+                let rem_base_px = self.config_store.get().rem_base_px;
+                let frecency = self.db.load_frecency_scores(&query, now_ts);
+                let recent_context = if mode == SearchMode::Global && query.trim().is_empty() {
+                    self.recent_clipboard
+                        .detect(now_ts, rem_base_px, &self.rates)
+                } else {
+                    None
+                };
                 let _ = self.search_tx.send(SearchRequest {
                     generation,
                     mode,
                     query,
                     frecency,
-                    rem_base_px: self.config_store.get().rem_base_px,
+                    recent_context,
+                    rem_base_px,
                     rates: self.rates.clone(),
                 });
             }
@@ -295,7 +417,16 @@ impl AppContext {
                 item_id,
                 action,
             } => {
-                self.hide_launcher();
+                let keep_open = matches!(
+                    action,
+                    ItemAction::RunScript {
+                        mode: ScriptMode::Inline,
+                        ..
+                    } | ItemAction::TriggerOnlineTranslate { .. }
+                );
+                if !keep_open {
+                    self.hide_launcher();
+                }
                 self.execute_primary_action(&query_prefix, &item_id, action);
             }
             UiEffect::ExecuteSubAction {
@@ -304,14 +435,23 @@ impl AppContext {
                 primary_action,
                 sub_action,
             } => {
-                self.hide_launcher();
+                let keep_open = matches!(
+                    sub_action,
+                    SubActionKind::TogglePinClipboard(_)
+                        | SubActionKind::DeleteClipboard(_)
+                        | SubActionKind::ClearUnpinnedClipboard
+                );
+                if !keep_open {
+                    self.hide_launcher();
+                }
                 self.execute_sub_action(&query_prefix, &item_id, primary_action, sub_action);
             }
         }
     }
 
     fn execute_primary_action(&mut self, query_prefix: &str, item_id: &str, action: ItemAction) {
-        if !query_prefix.is_empty() && !item_id.starts_with("calc:") {
+        if !query_prefix.is_empty() && !item_id.starts_with("calc:") && !item_id.starts_with("ctx:")
+        {
             let _ = self
                 .db
                 .record_frecency(query_prefix, item_id, now_unix_secs());
@@ -335,6 +475,64 @@ impl AppContext {
                     self.show_toast("写入剪贴板失败");
                 }
             }
+            ItemAction::PasteClipboardItem {
+                kind,
+                content,
+                image_path,
+                ..
+            } => {
+                let text_to_paste = if kind == ClipKind::Image {
+                    image_path
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(content)
+                } else {
+                    content
+                };
+                let auto_paste = self.config_store.get().auto_paste;
+                if paste_text_to_previous_window(&text_to_paste, self.prev_hwnd, auto_paste).is_ok()
+                {
+                    if !auto_paste {
+                        self.show_toast("已复制到剪贴板");
+                    }
+                } else {
+                    self.show_toast("写入剪贴板失败");
+                }
+            }
+            ItemAction::RunScript {
+                path,
+                title,
+                ext,
+                mode,
+                accepts_args,
+                user_args,
+                ..
+            } => {
+                let entry = ScriptEntry {
+                    id: item_id.to_string(),
+                    keyword: title.clone(),
+                    title: title.clone(),
+                    path,
+                    ext,
+                    mode,
+                    accepts_args,
+                    require_confirm: false,
+                };
+                if mode == ScriptMode::Inline {
+                    self.show_toast("正在执行脚本...");
+                }
+                let _ = self.io_tx.send(IoTask::RunScript { entry, user_args });
+            }
+            ItemAction::TriggerOnlineTranslate { text } => {
+                let cfg = self.config_store.get().clone();
+                let _ = self.io_tx.send(IoTask::TranslateOnline {
+                    query: text,
+                    provider: cfg.translate_provider,
+                    api_url: cfg.translate_api_url,
+                    model: cfg.translate_model,
+                    manual: true,
+                });
+                self.show_toast("正在请求在线翻译...");
+            }
             ItemAction::AppendNote(note) => {
                 let target = self
                     .config_store
@@ -342,19 +540,22 @@ impl AppContext {
                     .quick_note_path
                     .as_ref()
                     .filter(|s| !s.trim().is_empty())
-                    .map(std::path::PathBuf::from)
+                    .map(PathBuf::from)
                     .unwrap_or_else(|| self.paths.default_inbox_file());
                 match append_quick_note(&target, &note) {
                     Ok(_) => self.show_toast("闪念已记录到 Inbox.md"),
                     Err(err) => self.show_toast(&format!("记录失败: {err}")),
                 }
             }
+            ItemAction::OpenUrl(url) => {
+                let _ = open_path(std::path::Path::new(&url), false);
+            }
             ItemAction::OpenSettings => {
                 let _ = open_path(self.config_store.path(), false);
-                self.show_toast("已打开 config.toml（Phase 4 接入设置界面）");
+                self.show_toast("已打开 config.toml");
             }
             ItemAction::TriggerRebuildIndex => {
-                self.file_search.trigger_local_rebuild();
+                self.shared.files.trigger_local_rebuild();
                 self.show_toast("已启动后台低优先级重建索引");
             }
             ItemAction::OpenUserDataDir => {
@@ -392,7 +593,68 @@ impl AppContext {
                     self.show_toast(&format!("提权运行失败: {err}"));
                 }
             }
+            SubActionKind::TogglePinClipboard(id) => {
+                if let Ok(pinned) = self.db.toggle_clipboard_pin(id) {
+                    self.refresh_clipboard_snapshot();
+                    self.show_toast(if pinned {
+                        "已置顶剪贴板条目"
+                    } else {
+                        "已取消置顶"
+                    });
+                }
+            }
+            SubActionKind::DeleteClipboard(id) => {
+                if let Ok(maybe_img) = self.db.delete_clipboard_item(id) {
+                    if let Some(p) = maybe_img {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.refresh_clipboard_snapshot();
+                    self.show_toast("已删除剪贴板记录");
+                }
+            }
+            SubActionKind::ClearUnpinnedClipboard => {
+                if let Ok(imgs) = self.db.clear_unpinned_clipboard() {
+                    for p in imgs {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.refresh_clipboard_snapshot();
+                    self.show_toast("已清空未置顶历史（置顶项已保留）");
+                }
+            }
+            SubActionKind::ShowPreview { title, text } => {
+                self.state.show_inline_preview(title, text);
+                self.render_now();
+                self.start_anim_timer();
+            }
         }
+    }
+
+    fn refresh_clipboard_snapshot(&mut self) {
+        let items = self.db.query_clipboard_items("", 120);
+        if let Ok(mut guard) = self.shared.clipboard.write() {
+            *guard = items;
+        }
+        if self.state.is_visible() && self.state.search_mode == SearchMode::Clipboard {
+            let effect = self.state.on_query_changed();
+            self.apply_effect(effect);
+        }
+    }
+
+    fn on_clipboard_update(&mut self) {
+        let excluded = self.config_store.get().clipboard_excluded_apps.clone();
+        let Some(payload) = capture_clipboard_payload(&excluded) else {
+            return;
+        };
+        if let ClipboardPayload::Text(ref t) = payload {
+            self.recent_clipboard.record_text(t, now_unix_secs());
+        }
+        let cfg = self.config_store.get();
+        let _ = self.io_tx.send(IoTask::PersistClipboard {
+            payload,
+            max_items: cfg.clipboard_max_items,
+            max_days: cfg.clipboard_max_days,
+            max_image_mb: cfg.clipboard_max_image_mb,
+        });
     }
 
     fn drain_search_responses(&mut self) {
@@ -405,6 +667,87 @@ impl AppContext {
         {
             self.start_anim_timer();
             self.render_now();
+        }
+    }
+
+    fn drain_io_results(&mut self) {
+        while let Ok(res) = self.io_rx.try_recv() {
+            match res {
+                IoResult::ClipboardSnapshot(items) => {
+                    if let Ok(mut guard) = self.shared.clipboard.write() {
+                        *guard = items;
+                    }
+                    if self.state.is_visible() && self.state.search_mode == SearchMode::Clipboard {
+                        let effect = self.state.on_query_changed();
+                        self.apply_effect(effect);
+                    }
+                }
+                IoResult::ScriptFinished {
+                    title,
+                    mode,
+                    result,
+                } => match result {
+                    Ok(out) => {
+                        if out.timed_out {
+                            self.show_toast(&format!("{title} 超时已安全终止"));
+                        } else if mode == ScriptMode::Inline {
+                            let combined = match (out.stdout.is_empty(), out.stderr.is_empty()) {
+                                (false, false) => format!("{}\n{}", out.stdout, out.stderr),
+                                (false, true) => out.stdout,
+                                (true, false) => out.stderr,
+                                (true, true) => "(脚本执行完成，无输出内容)".to_string(),
+                            };
+                            if self.state.is_visible() {
+                                self.state.show_inline_preview(title, combined);
+                                self.start_anim_timer();
+                                self.render_now();
+                            } else {
+                                self.show_toast(&format!("{title} 已完成"));
+                            }
+                        } else if out.success {
+                            self.show_toast(&format!("{title} 已完成"));
+                        } else {
+                            self.show_toast(&format!(
+                                "{title} 返回非零 ({:?})",
+                                out.exit_code.unwrap_or(-1)
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(&format!("{title} 失败: {err}"));
+                    }
+                },
+                IoResult::TranslateFinished {
+                    query,
+                    manual,
+                    result,
+                } => match result {
+                    Ok(translated) => {
+                        if let Ok(mut guard) = self.shared.online_translation.write() {
+                            *guard = Some((query.clone(), translated.clone()));
+                        }
+                        if self.state.is_visible() {
+                            if self.state.search_mode == SearchMode::Translate {
+                                let effect = self.state.on_query_changed();
+                                self.apply_effect(effect);
+                            } else if manual {
+                                self.state
+                                    .show_inline_preview(format!("翻译：{query}"), translated);
+                                self.start_anim_timer();
+                                self.render_now();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.show_toast(&err.to_string());
+                        }
+                    }
+                },
+                IoResult::RatesUpdated(table) => {
+                    self.rates = table;
+                }
+            }
         }
     }
 
@@ -459,11 +802,16 @@ impl AppContext {
         let ly = phys_y as f32 / scale;
 
         let show_submenu = self.state.mode == IslandMode::SubMenu;
+        let visible_rows = if self.state.mode == IslandMode::InlinePreview {
+            0
+        } else {
+            self.state.results.len()
+        };
         let layout = compute_frame_layout(
             self.state.springs.width.value,
             self.state.springs.height.value,
             self.state.springs.corner_radius.value,
-            self.state.results.len(),
+            visible_rows,
             show_submenu,
             self.state.prefix_label(),
         );
@@ -473,7 +821,7 @@ impl AppContext {
             return;
         }
 
-        if is_left {
+        if is_left && self.state.mode != IslandMode::InlinePreview {
             for (idx, row) in layout.row_rects.iter().enumerate() {
                 if row.contains(lx, ly) && idx < self.state.results.len() {
                     self.state.selected_index = idx;
@@ -609,7 +957,7 @@ impl AppContext {
                 match action {
                     TrayAction::ToggleLauncher => self.toggle_launcher(),
                     TrayAction::RebuildIndex => {
-                        self.file_search.trigger_local_rebuild();
+                        self.shared.files.trigger_local_rebuild();
                         self.show_toast("正在后台重建本地全盘索引");
                     }
                     TrayAction::OpenConfigDir => {
@@ -669,28 +1017,47 @@ impl AppContext {
     }
 }
 
-/// 启动 ZephBar 主事件循环（含存储、异步 Search Worker 与后台索引服务）
+/// 启动 ZephBar 主事件循环（含存储、异步 Search Worker、2 线程 IO 池与后台索引服务）
 pub fn run() -> ZephResult<()> {
     let paths = AppPaths::resolve_and_init()?;
     let config_store = ConfigStore::load_or_create(paths.config_file())?;
     let db = StorageDb::open(&paths.sqlite_db_file())?;
 
-    let apps_cache = Arc::new(RwLock::new(Vec::<AppEntry>::new()));
+    let initial_clips = db.query_clipboard_items("", 120);
     let file_search = Arc::new(TieredFileSearch::new(
         paths.file_index_file(),
         config_store.get().index_exclude_dirs.clone(),
     ));
+    let shared = Arc::new(SharedSearchData {
+        apps: RwLock::new(Vec::new()),
+        scripts: RwLock::new(scan_scripts(&paths.scripts_dir())),
+        clipboard: RwLock::new(initial_clips),
+        offline_dict: RwLock::new(None),
+        online_translation: RwLock::new(None),
+        files: Arc::clone(&file_search),
+    });
 
     let (search_tx, worker_rx) = unbounded::<SearchRequest>();
     let (worker_tx, search_rx) = unbounded::<SearchResponse>();
+    let (io_tx, io_worker_rx) = unbounded::<IoTask>();
+    let (io_worker_tx, io_rx) = unbounded::<IoResult>();
+
+    let rates_path = paths.rates_cache_file();
+    let dict_path = paths.dict_file();
+    let db_path = paths.sqlite_db_file();
+    let clip_images_dir = paths.clipboard_images_dir();
 
     let mut ctx = Box::new(AppContext::new(
         paths,
         config_store,
         db,
-        Arc::clone(&file_search),
-        search_tx,
-        search_rx,
+        Arc::clone(&shared),
+        WorkerChannels {
+            search_tx,
+            search_rx,
+            io_tx: io_tx.clone(),
+            io_rx,
+        },
     ));
     let ctx_ptr: *mut AppContext = &raw mut *ctx;
 
@@ -717,12 +1084,12 @@ pub fn run() -> ZephResult<()> {
     ctx.hotkey = Some(hotkey);
     ctx.tray = Some(tray);
     ctx.toast = ToastWindow::create().ok();
+    ctx._clipboard_listener = Some(ClipboardListener::register(hwnd));
     ctx._fullscreen_hook = FullscreenHook::install(hwnd);
 
     // 启动固定 Search Worker 线程（带队列积压跳过，仅处理最新搜索请求）
     let worker_hwnd_raw = hwnd.0 as isize;
-    let worker_apps = Arc::clone(&apps_cache);
-    let worker_files = Arc::clone(&file_search);
+    let worker_shared = Arc::clone(&shared);
     thread::Builder::new()
         .name("zeph-search-worker".to_string())
         .spawn(move || {
@@ -730,10 +1097,43 @@ pub fn run() -> ZephResult<()> {
                 while let Ok(newer) = worker_rx.try_recv() {
                     req = newer;
                 }
-                let apps_snapshot = worker_apps.read().map(|g| g.clone()).unwrap_or_default();
+                let apps_snap = worker_shared
+                    .apps
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let scripts_snap = worker_shared
+                    .scripts
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let clips_snap = worker_shared
+                    .clipboard
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let dict_snap = worker_shared
+                    .offline_dict
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let online_snap = worker_shared
+                    .online_translation
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let online_pair = online_snap
+                    .as_ref()
+                    .map(|(src, dst)| (src.as_str(), dst.as_str()));
+
                 let search_ctx = SearchContext {
-                    apps: &apps_snapshot,
-                    files: Some(&worker_files),
+                    apps: &apps_snap,
+                    scripts: &scripts_snap,
+                    files: Some(&worker_shared.files),
+                    clipboard_items: &clips_snap,
+                    recent_context: req.recent_context.as_ref(),
+                    offline_dict: dict_snap.as_ref(),
+                    online_translation: online_pair,
                     frecency: &req.frecency,
                     rem_base_px: req.rem_base_px,
                     rates: &req.rates,
@@ -753,22 +1153,103 @@ pub fn run() -> ZephResult<()> {
         })
         .map_err(|e| ZephError::Init(format!("创建搜索工作线程失败: {e}")))?;
 
-    // 启动后台索引初始化线程：先扫描应用，再启动本地文件兜底索引（若未装 Everything 则静默全盘建索）
-    let bg_apps = Arc::clone(&apps_cache);
-    let bg_files = Arc::clone(&file_search);
+    // 启动固定 2 线程轻量 IO 池（剪贴板图片 WIC 编码落盘、脚本执行、WinHTTP 翻译与汇率更新）
+    for worker_idx in 0..2 {
+        let rx = io_worker_rx.clone();
+        let tx = io_worker_tx.clone();
+        let w_db_path = db_path.clone();
+        let w_images_dir = clip_images_dir.clone();
+        let io_hwnd_raw = hwnd.0 as isize;
+
+        thread::Builder::new()
+            .name(format!("zeph-io-{worker_idx}"))
+            .spawn(move || {
+                let mut local_db: Option<StorageDb> = None;
+                while let Ok(task) = rx.recv() {
+                    let out = match task {
+                        IoTask::PersistClipboard {
+                            payload,
+                            max_items,
+                            max_days,
+                            max_image_mb,
+                        } => {
+                            if local_db.is_none() {
+                                local_db = StorageDb::open(&w_db_path).ok();
+                            }
+                            let Some(db_conn) = local_db.as_ref() else {
+                                continue;
+                            };
+                            persist_clipboard_payload(
+                                db_conn,
+                                &w_images_dir,
+                                payload,
+                                max_items,
+                                max_days,
+                                max_image_mb,
+                            );
+                            IoResult::ClipboardSnapshot(db_conn.query_clipboard_items("", 120))
+                        }
+                        IoTask::RunScript { entry, user_args } => IoResult::ScriptFinished {
+                            title: entry.title.clone(),
+                            mode: entry.mode,
+                            result: execute_script(&entry, user_args.as_deref()),
+                        },
+                        IoTask::TranslateOnline {
+                            query,
+                            provider,
+                            api_url,
+                            model,
+                            manual,
+                        } => {
+                            let res = translate_online(&query, &provider, &api_url, &model);
+                            IoResult::TranslateFinished {
+                                query,
+                                manual,
+                                result: res,
+                            }
+                        }
+                        IoTask::RefreshRates { cache_path } => {
+                            match refresh_exchange_rates(&cache_path) {
+                                Ok(table) => IoResult::RatesUpdated(table),
+                                Err(_) => continue,
+                            }
+                        }
+                    };
+                    let _ = tx.send(out);
+                    let target = HWND(io_hwnd_raw as *mut core::ffi::c_void);
+                    // SAFETY: 通知 UI 主线程取回后台 IO 结果。
+                    unsafe {
+                        let _ = PostMessageW(Some(target), WM_APP_IO_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            })
+            .map_err(|e| ZephError::Init(format!("创建 IO 工作线程失败: {e}")))?;
+    }
+
+    // 启动后台索引初始化线程：扫描应用、加载/生成 ZDCT 离线词典并启动本地文件增量索引
+    let bg_shared = Arc::clone(&shared);
     thread::Builder::new()
         .name("zeph-index-bootstrap".to_string())
         .spawn(move || {
+            if let Ok(dict) = OfflineDictionary::open_or_seed(&dict_path)
+                && let Ok(mut guard) = bg_shared.offline_dict.write()
+            {
+                *guard = Some(Arc::new(dict));
+            }
             let scanned = scan_installed_apps();
-            if let Ok(mut guard) = bg_apps.write() {
+            if let Ok(mut guard) = bg_shared.apps.write() {
                 *guard = scanned;
             }
-            // 启动普通权限本地盘符监听；若已有 .zidx 则秒挂载，无索引且未检测 Everything 时首次后台扫盘
-            let need_initial_scan = bg_files.local_indexed_count() == 0
-                && bg_files.active_backend_name() == "内置普通权限全盘索引";
-            bg_files.start_local_index(need_initial_scan);
+            let need_initial_scan = bg_shared.files.local_indexed_count() == 0
+                && bg_shared.files.active_backend_name() == "内置普通权限全盘索引";
+            bg_shared.files.start_local_index(need_initial_scan);
         })
         .map_err(|e| ZephError::Init(format!("创建后台索引线程失败: {e}")))?;
+
+    // 静默派发一次实时汇率缓存刷新（无网时静默忽略并沿用本地缓存）
+    let _ = io_tx.send(IoTask::RefreshRates {
+        cache_path: rates_path,
+    });
 
     ctx.refresh_fullscreen_dnd();
     if !ctx.state.fullscreen_suppressed {
@@ -816,8 +1297,24 @@ unsafe extern "system" fn main_wnd_proc(
             ctx.toggle_launcher();
             LRESULT(0)
         }
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_CLIPBOARD => {
+            if ctx.state.is_visible() && ctx.state.search_mode == SearchMode::Clipboard {
+                ctx.hide_launcher();
+            } else {
+                ctx.open_launcher(true);
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            ctx.on_clipboard_update();
+            LRESULT(0)
+        }
         WM_APP_SEARCH_DONE => {
             ctx.drain_search_responses();
+            LRESULT(0)
+        }
+        WM_APP_IO_DONE => {
+            ctx.drain_io_results();
             LRESULT(0)
         }
         WM_APP_FULLSCREEN_CHECK => {
@@ -854,6 +1351,22 @@ unsafe extern "system" fn main_wnd_proc(
                     ctx.kill_timer(TIMER_TOAST_HIDE);
                     if let Some(toast) = &ctx.toast {
                         toast.hide();
+                    }
+                }
+                TIMER_TRANSLATE_DEBOUNCE => {
+                    ctx.kill_timer(TIMER_TRANSLATE_DEBOUNCE);
+                    if let Some(q) = ctx.pending_translate_query.take()
+                        && ctx.state.is_visible()
+                        && ctx.state.search_mode == SearchMode::Translate
+                    {
+                        let cfg = ctx.config_store.get().clone();
+                        let _ = ctx.io_tx.send(IoTask::TranslateOnline {
+                            query: q,
+                            provider: cfg.translate_provider,
+                            api_url: cfg.translate_api_url,
+                            model: cfg.translate_model,
+                            manual: false,
+                        });
                     }
                 }
                 _ => {}

@@ -61,14 +61,18 @@ pub struct NewClipItem {
 pub struct ClipRecord {
     pub id: i64,
     pub kind: ClipKind,
+    #[allow(dead_code)]
     pub content_hash: String,
     pub text_content: Option<String>,
     pub preview_text: String,
     pub image_path: Option<String>,
+    #[allow(dead_code)]
     pub image_bytes: u64,
     pub color_hex: Option<String>,
     pub pinned: bool,
+    #[allow(dead_code)]
     pub created_at: i64,
+    #[allow(dead_code)]
     pub updated_at: i64,
 }
 
@@ -92,6 +96,7 @@ impl StorageDb {
     }
 
     /// 打开内存数据库（供单元测试使用）
+    #[cfg(test)]
     pub fn open_in_memory() -> ZephResult<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ZephError::Init(format!("创建内存 SQLite 失败: {e}")))?;
@@ -138,6 +143,7 @@ impl StorageDb {
     }
 
     /// 迁移目录前合拢 WAL 日志，避免落盘不一致
+    #[allow(dead_code)]
     pub fn checkpoint_truncate(&self) -> ZephResult<()> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")

@@ -1,10 +1,10 @@
 //! 灵动岛状态机与真实搜索交互流转
 //!
 //! 实现流程：
-//! 1. 管理灵动岛 `Hidden / ExpandedBar / ExpandedList / SubMenu` 状态与阻尼弹簧目标同步；
+//! 1. 管理灵动岛 `Hidden / ExpandedBar / ExpandedList / SubMenu / InlinePreview` 状态与阻尼弹簧目标同步；
 //! 2. 识别前缀指令（`f `、`dir `、`n `、`tr `、`fy `、`cc `）切换左侧轻胶囊模式，空输入按 `Backspace` 自动退出前缀；
-//! 3. 维护搜索请求自增版本号 `generation: u64`，丢弃慢到来的过期异步结果并驱动真实 `SearchItem` 渲染与二级动作；
-//! 4. 所有外部副作用（搜索、执行应用/文件、复制、追加笔记、写 Frecency）通过 `UiEffect` 返回给 `AppContext`。
+//! 3. 支持 `Ctrl + Shift + V` 独立直达剪贴板流、高危脚本二次确认拦截、以及多行结果内嵌预览面板；
+//! 4. 维护搜索请求自增版本号 `generation: u64`，丢弃慢到来的过期异步结果并驱动所有外部 `UiEffect`。
 
 use crate::core::router::{
     ItemAction, SearchItem, SearchMode, SubActionItem, SubActionKind, parse_prefix,
@@ -12,6 +12,7 @@ use crate::core::router::{
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
     CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, SEARCH_BAR_HEIGHT, compute_target_capsule,
+    compute_target_preview,
 };
 use crate::ui::spring::IslandSprings;
 
@@ -22,6 +23,16 @@ pub enum IslandMode {
     ExpandedBar,
     ExpandedList,
     SubMenu,
+    InlinePreview,
+}
+
+/// 高危脚本二次确认挂起状态
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingScriptConfirm {
+    pub query_prefix: String,
+    pub item_id: String,
+    pub title: String,
+    pub action: ItemAction,
 }
 
 /// 状态机输出给外层窗口与后台工作线程的纯指令
@@ -62,6 +73,11 @@ pub struct IslandState {
     pub selected_index: usize,
     pub selected_action: usize,
     pub generation: u64,
+    /// 高危脚本二次确认卡片
+    pub pending_confirm: Option<PendingScriptConfirm>,
+    /// 内嵌多行文本预览标题与正文
+    pub preview_title: String,
+    pub preview_body: String,
     /// 是否启用全屏免打扰模式（默认开启）
     pub dnd_enabled: bool,
     /// 当前是否正处于全屏游戏/视频免打扰暂停状态
@@ -85,6 +101,9 @@ impl IslandState {
             selected_index: 0,
             selected_action: 0,
             generation: 0,
+            pending_confirm: None,
+            preview_title: String::new(),
+            preview_body: String::new(),
             dnd_enabled: true,
             fullscreen_suppressed: false,
         }
@@ -112,6 +131,9 @@ impl IslandState {
         self.results.clear();
         self.selected_index = 0;
         self.selected_action = 0;
+        self.pending_confirm = None;
+        self.preview_title.clear();
+        self.preview_body.clear();
         self.generation = self.generation.wrapping_add(1);
         self.mode = IslandMode::ExpandedBar;
         self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
@@ -123,6 +145,26 @@ impl IslandState {
         );
     }
 
+    /// 独立剪贴板热键（Ctrl + Shift + V）直达剪贴板流模式
+    pub fn open_clipboard_mode(&mut self) -> UiEffect {
+        self.open();
+        self.search_mode = SearchMode::Clipboard;
+        UiEffect::DispatchSearch {
+            generation: self.generation,
+            mode: SearchMode::Clipboard,
+            query: String::new(),
+        }
+    }
+
+    /// 进入内嵌多行输出预览面板（脚本输出 / 长句翻译 / 剪贴板全文）
+    pub fn show_inline_preview(&mut self, title: String, body: String) {
+        self.pending_confirm = None;
+        self.preview_title = title;
+        self.preview_body = body;
+        self.mode = IslandMode::InlinePreview;
+        self.sync_spring_targets();
+    }
+
     /// 隐藏主窗口并归位内部状态
     pub fn hide(&mut self) {
         self.mode = IslandMode::Hidden;
@@ -131,6 +173,9 @@ impl IslandState {
         self.results.clear();
         self.selected_index = 0;
         self.selected_action = 0;
+        self.pending_confirm = None;
+        self.preview_title.clear();
+        self.preview_body.clear();
         self.generation = self.generation.wrapping_add(1);
         self.springs.snap_all(180.0, 34.0, 17.0, 0.0);
     }
@@ -139,6 +184,10 @@ impl IslandState {
     pub fn on_query_changed(&mut self) -> UiEffect {
         if self.mode == IslandMode::Hidden {
             return UiEffect::None;
+        }
+        self.pending_confirm = None;
+        if self.mode == IslandMode::InlinePreview {
+            self.mode = IslandMode::ExpandedBar;
         }
 
         if self.search_mode == SearchMode::Global
@@ -153,14 +202,6 @@ impl IslandState {
         self.generation = self.generation.wrapping_add(1);
         self.selected_action = 0;
 
-        if self.search_mode == SearchMode::Global && self.input.text().trim().is_empty() {
-            self.results.clear();
-            self.selected_index = 0;
-            self.mode = IslandMode::ExpandedBar;
-            self.sync_spring_targets();
-            return UiEffect::Redraw;
-        }
-
         UiEffect::DispatchSearch {
             generation: self.generation,
             mode: self.search_mode,
@@ -173,6 +214,7 @@ impl IslandState {
         if self.input.has_composition() {
             return UiEffect::None;
         }
+        self.pending_confirm = None;
         if self.input.text().is_empty() && self.search_mode != SearchMode::Global {
             self.search_mode = SearchMode::Global;
             return self.on_query_changed();
@@ -190,6 +232,9 @@ impl IslandState {
             return false;
         }
         self.results = items;
+        if self.mode == IslandMode::InlinePreview {
+            return false;
+        }
         if self.results.is_empty() {
             self.selected_index = 0;
             self.mode = IslandMode::ExpandedBar;
@@ -207,6 +252,7 @@ impl IslandState {
     }
 
     pub fn on_key_up(&mut self) -> UiEffect {
+        self.pending_confirm = None;
         match self.mode {
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = if self.selected_index == 0 {
@@ -230,6 +276,7 @@ impl IslandState {
     }
 
     pub fn on_key_down(&mut self) -> UiEffect {
+        self.pending_confirm = None;
         match self.mode {
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = (self.selected_index + 1) % self.results.len();
@@ -245,6 +292,7 @@ impl IslandState {
     }
 
     pub fn on_key_tab(&mut self) -> UiEffect {
+        self.pending_confirm = None;
         match self.mode {
             IslandMode::ExpandedList if !self.active_sub_actions().is_empty() => {
                 self.selected_action = 0;
@@ -262,14 +310,77 @@ impl IslandState {
     }
 
     pub fn on_key_enter(&mut self) -> UiEffect {
+        // 若正在高危脚本二次确认中，第二次 Enter 放行执行
+        if let Some(mut pending) = self.pending_confirm.take() {
+            if let ItemAction::RunScript {
+                ref mut confirm, ..
+            } = pending.action
+            {
+                *confirm = false;
+            }
+            let stay_open_for_inline = matches!(
+                pending.action,
+                ItemAction::RunScript {
+                    mode: crate::core::scripts::ScriptMode::Inline,
+                    ..
+                }
+            );
+            if !stay_open_for_inline {
+                self.hide();
+            }
+            return UiEffect::ExecuteItem {
+                query_prefix: pending.query_prefix,
+                item_id: pending.item_id,
+                action: pending.action,
+            };
+        }
+
         let query_prefix = self.input.text().trim().to_string();
         match self.mode {
+            IslandMode::InlinePreview => {
+                let text = self.preview_body.clone();
+                if text.is_empty() {
+                    return UiEffect::None;
+                }
+                self.hide();
+                UiEffect::ExecuteItem {
+                    query_prefix: String::new(),
+                    item_id: "preview:copy".to_string(),
+                    action: ItemAction::CopyText(text),
+                }
+            }
             IslandMode::ExpandedList => {
                 let Some(item) = self.results.get(self.selected_index).cloned() else {
                     return UiEffect::None;
                 };
-                if item.action == ItemAction::None {
-                    return UiEffect::None;
+                match &item.action {
+                    ItemAction::None => return UiEffect::None,
+                    ItemAction::RunScript {
+                        title,
+                        confirm: true,
+                        ..
+                    } => {
+                        self.pending_confirm = Some(PendingScriptConfirm {
+                            query_prefix,
+                            item_id: item.id,
+                            title: title.clone(),
+                            action: item.action,
+                        });
+                        return UiEffect::Redraw;
+                    }
+                    ItemAction::RunScript {
+                        mode: crate::core::scripts::ScriptMode::Inline,
+                        ..
+                    }
+                    | ItemAction::TriggerOnlineTranslate { .. } => {
+                        // 内嵌脚本或在线翻译不主动隐藏窗口，待结果回来原地切换/刷新
+                        return UiEffect::ExecuteItem {
+                            query_prefix,
+                            item_id: item.id,
+                            action: item.action,
+                        };
+                    }
+                    _ => {}
                 }
                 self.hide();
                 UiEffect::ExecuteItem {
@@ -285,7 +396,22 @@ impl IslandState {
                 let Some(sub) = item.sub_actions.get(self.selected_action).cloned() else {
                     return UiEffect::None;
                 };
-                self.hide();
+                if let SubActionKind::ShowPreview { title, text } = sub.action {
+                    self.show_inline_preview(title, text);
+                    return UiEffect::Redraw;
+                }
+                let refresh_only = matches!(
+                    sub.action,
+                    SubActionKind::TogglePinClipboard(_)
+                        | SubActionKind::DeleteClipboard(_)
+                        | SubActionKind::ClearUnpinnedClipboard
+                );
+                if !refresh_only {
+                    self.hide();
+                } else {
+                    self.mode = IslandMode::ExpandedList;
+                    self.sync_spring_targets();
+                }
                 UiEffect::ExecuteSubAction {
                     query_prefix,
                     item_id: item.id,
@@ -308,13 +434,26 @@ impl IslandState {
         }
     }
 
-    /// Esc 分级返回：IME 预编辑 → SubMenu → ExpandedList / ExpandedBar → Hidden
+    /// Esc 分级返回：IME 预编辑 → 高危确认取消 → InlinePreview / SubMenu → ExpandedList / ExpandedBar → Hidden
     pub fn on_key_escape(&mut self) -> UiEffect {
         if self.input.has_composition() {
             self.input.cancel_composition();
             return UiEffect::Redraw;
         }
+        if self.pending_confirm.take().is_some() {
+            return UiEffect::Redraw;
+        }
         match self.mode {
+            IslandMode::InlinePreview => {
+                if self.results.is_empty() {
+                    self.hide();
+                    UiEffect::HideWindow
+                } else {
+                    self.mode = IslandMode::ExpandedList;
+                    self.sync_spring_targets();
+                    UiEffect::Redraw
+                }
+            }
             IslandMode::SubMenu => {
                 self.mode = IslandMode::ExpandedList;
                 self.sync_spring_targets();
@@ -337,6 +476,7 @@ impl IslandState {
             IslandMode::ExpandedBar => compute_target_capsule(0, false),
             IslandMode::ExpandedList => compute_target_capsule(self.results.len(), false),
             IslandMode::SubMenu => compute_target_capsule(self.results.len(), true),
+            IslandMode::InlinePreview => compute_target_preview(),
         };
         self.springs
             .set_targets(target.width, target.height, target.corner_radius, 1.0);
@@ -346,6 +486,7 @@ impl IslandState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::scripts::ScriptMode;
     use std::path::PathBuf;
 
     fn sample_item() -> SearchItem {
@@ -355,6 +496,8 @@ mod tests {
             subtitle: r"C:\Windows\System32\calc.exe".into(),
             tag: "应用".into(),
             score: 800,
+            color_rgba: None,
+            pinned: false,
             action: ItemAction::OpenFile(PathBuf::from(r"C:\Windows\System32\calc.exe")),
             sub_actions: vec![
                 SubActionItem {
@@ -414,5 +557,65 @@ mod tests {
 
         let _ = state.on_backspace();
         assert_eq!(state.search_mode, SearchMode::Global);
+    }
+
+    #[test]
+    fn inline_preview_and_high_risk_script_confirm_should_work() {
+        let mut state = IslandState::new();
+        assert!(matches!(
+            state.open_clipboard_mode(),
+            UiEffect::DispatchSearch {
+                mode: SearchMode::Clipboard,
+                ..
+            }
+        ));
+
+        let danger_script = SearchItem {
+            id: "script:clean".into(),
+            title: "清理缓存".into(),
+            subtitle: "高危".into(),
+            tag: "脚本".into(),
+            score: 900,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::RunScript {
+                path: PathBuf::from(r"C:\clean.ps1"),
+                title: "清理缓存".into(),
+                ext: "ps1".into(),
+                mode: ScriptMode::Inline,
+                accepts_args: false,
+                user_args: None,
+                confirm: true,
+            },
+            sub_actions: Vec::new(),
+        };
+        assert!(state.apply_search_results(state.generation, vec![danger_script]));
+
+        // 首次 Enter 进入二次确认，不直接执行
+        assert_eq!(state.on_key_enter(), UiEffect::Redraw);
+        assert!(state.pending_confirm.is_some());
+
+        // 按 Esc 取消确认
+        assert_eq!(state.on_key_escape(), UiEffect::Redraw);
+        assert!(state.pending_confirm.is_none());
+
+        // 再次 Enter -> Enter 确认放行执行
+        assert_eq!(state.on_key_enter(), UiEffect::Redraw);
+        assert!(matches!(state.on_key_enter(), UiEffect::ExecuteItem { .. }));
+
+        // 进入内嵌输出预览，按 Esc 返回列表，再进入按 Enter 复制正文
+        state.show_inline_preview("脚本输出".into(), "line1\nline2".into());
+        assert_eq!(state.mode, IslandMode::InlinePreview);
+        assert_eq!(state.on_key_escape(), UiEffect::Redraw);
+        assert_eq!(state.mode, IslandMode::ExpandedList);
+
+        state.show_inline_preview("脚本输出".into(), "line1\nline2".into());
+        match state.on_key_enter() {
+            UiEffect::ExecuteItem {
+                action: ItemAction::CopyText(s),
+                ..
+            } => assert_eq!(s, "line1\nline2"),
+            other => panic!("expected CopyText, got {other:?}"),
+        }
     }
 }

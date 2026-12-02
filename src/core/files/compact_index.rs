@@ -46,10 +46,6 @@ impl IndexBuilder {
         Self::default()
     }
 
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// 添加一个文件或目录节点，返回分配的节点 ID
     pub fn push_node(&mut self, parent_id: u32, name: &str, is_dir: bool, mtime_sec: u32) -> u32 {
         let name_bytes = name.as_bytes();

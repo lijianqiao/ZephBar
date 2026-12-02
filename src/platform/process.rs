@@ -7,8 +7,6 @@
 //! 3. 收集 stdout/stderr 原始字节流后，采用 `UTF-8 优先 → MultiByteToWideChar(CP_ACP) 回退 GBK` 解码，
 //!    彻底解决中文 Windows 下 `.bat` / `.ps1` 输出乱码问题。
 
-#![allow(dead_code)]
-
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;

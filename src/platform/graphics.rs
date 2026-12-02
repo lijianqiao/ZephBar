@@ -47,9 +47,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -73,7 +74,7 @@ use windows::core::{GUID, HSTRING, Interface, PCWSTR, implement, w};
 use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
     IslandLayout, RectF, TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH,
-    compute_frame_layout,
+    compute_frame_layout, compute_preview_body_rect,
 };
 use crate::ui::state::{IslandMode, IslandState};
 use crate::ui::theme::{ColorRgba, GlassTheme};
@@ -211,6 +212,7 @@ pub struct LiquidGlassRenderer {
     fmt_subtitle: IDWriteTextFormat,
     fmt_tag: IDWriteTextFormat,
     fmt_action: IDWriteTextFormat,
+    fmt_multiline: IDWriteTextFormat,
 
     /// 本次是否成功启用了 Win11 原生毛玻璃（用于诊断日志与降级底色选择）
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -332,6 +334,7 @@ impl LiquidGlassRenderer {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+        let fmt_multiline = create_multiline_format(&dwrite_factory, 13.5)?;
 
         Ok(Self {
             hwnd,
@@ -357,6 +360,7 @@ impl LiquidGlassRenderer {
             fmt_subtitle,
             fmt_tag,
             fmt_action,
+            fmt_multiline,
             backdrop_active,
         })
     }
@@ -468,8 +472,15 @@ impl LiquidGlassRenderer {
 
             self.draw_capsule_chrome(&dc, &layout)?;
             let caret = self.draw_search_bar(&dc, &layout, state, caret_visible, scale)?;
-            self.draw_candidate_list(&dc, &layout, state)?;
-            self.draw_submenu(&dc, &layout, state)?;
+            if state.mode == IslandMode::InlinePreview {
+                self.draw_inline_preview(&dc, &layout, state)?;
+            } else {
+                self.draw_candidate_list(&dc, &layout, state)?;
+                self.draw_submenu(&dc, &layout, state)?;
+                if let Some(pending) = &state.pending_confirm {
+                    self.draw_confirm_overlay(&dc, &layout, &pending.title)?;
+                }
+            }
             caret
         };
 
@@ -845,16 +856,35 @@ impl LiquidGlassRenderer {
                 }
             }
 
-            // 左侧圆角小色块占位图标
+            // 左侧图标槽：颜色剪贴板条目渲染真实色块，常规条目渲染浅蓝图标占位
             let badge_rect = RectF::from_xywh(row.left + 12.0, row.top + 11.0, 28.0, 28.0);
-            let badge_brush =
-                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(37, 117, 252, 0.14))? };
-            unsafe {
-                dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &badge_brush);
+            if let Some(swatch) = item.color_rgba {
+                let swatch_brush = unsafe { create_solid_brush(dc, swatch)? };
+                let swatch_border = unsafe { create_solid_brush(dc, self.theme.divider)? };
+                unsafe {
+                    dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &swatch_brush);
+                    dc.DrawRoundedRectangle(
+                        &to_rounded_rect(badge_rect, 8.0),
+                        &swatch_border,
+                        0.9,
+                        None,
+                    );
+                }
+            } else {
+                let badge_brush =
+                    unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(37, 117, 252, 0.14))? };
+                unsafe {
+                    dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &badge_brush);
+                }
             }
 
+            let tag_text = if item.pinned {
+                format!("置顶 · {}", item.tag)
+            } else {
+                item.tag.clone()
+            };
             let title_x = row.left + 52.0;
-            let title_w = (row.width() - 130.0).max(40.0);
+            let title_w = (row.width() - 150.0).max(40.0);
             unsafe {
                 draw_single_line(
                     &self.dwrite_factory,
@@ -875,10 +905,10 @@ impl LiquidGlassRenderer {
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
-                    &item.tag,
+                    &tag_text,
                     &self.fmt_tag,
                     &secondary_brush,
-                    RectF::from_xywh(row.right - 74.0, row.top + 14.0, 60.0, 20.0),
+                    RectF::from_xywh(row.right - 94.0, row.top + 14.0, 80.0, 20.0),
                 )?;
             }
         }
@@ -947,6 +977,134 @@ impl LiquidGlassRenderer {
             }
         }
 
+        Ok(())
+    }
+
+    /// 绘制内嵌多行输出面板（脚本 stdout / 长句译文 / 剪贴板全文）
+    unsafe fn draw_inline_preview(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+    ) -> ZephResult<()> {
+        let Some(body_rect) = compute_preview_body_rect(layout.capsule) else {
+            return Ok(());
+        };
+        let cap = layout.capsule;
+        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        let header_y = cap.top + crate::ui::layout::SEARCH_BAR_HEIGHT;
+        unsafe {
+            dc.DrawLine(
+                Vector2 {
+                    x: cap.left + 16.0,
+                    y: header_y,
+                },
+                Vector2 {
+                    x: cap.right - 16.0,
+                    y: header_y,
+                },
+                &div_brush,
+                1.0,
+                None,
+            );
+        }
+
+        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
+        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+
+        let title_rect = RectF::new(
+            body_rect.left,
+            body_rect.top - 4.0,
+            body_rect.right,
+            body_rect.top + 18.0,
+        );
+        unsafe {
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                &state.preview_title,
+                &self.fmt_title,
+                &primary_brush,
+                title_rect,
+            )?;
+        }
+
+        let content_rect = RectF::new(
+            body_rect.left,
+            body_rect.top + 22.0,
+            body_rect.right,
+            body_rect.bottom,
+        );
+        let wide: Vec<u16> = state.preview_body.encode_utf16().collect();
+        let text_layout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                &wide,
+                &self.fmt_multiline,
+                content_rect.width(),
+                content_rect.height(),
+            )?
+        };
+        unsafe {
+            dc.DrawTextLayout(
+                Vector2 {
+                    x: content_rect.left,
+                    y: content_rect.top,
+                },
+                &text_layout,
+                &primary_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+
+        let footer = RectF::new(
+            cap.left + 20.0,
+            cap.bottom - 26.0,
+            cap.right - 20.0,
+            cap.bottom - 6.0,
+        );
+        unsafe {
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                "Enter 复制全文 · Esc 返回",
+                &self.fmt_subtitle,
+                &secondary_brush,
+                footer,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 高危脚本执行前在胶囊底部渲染轻量二次确认提示条
+    unsafe fn draw_confirm_overlay(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        title: &str,
+    ) -> ZephResult<()> {
+        let cap = layout.capsule;
+        if cap.height() < crate::ui::layout::SEARCH_BAR_HEIGHT + 34.0 {
+            return Ok(());
+        }
+        let bar = RectF::new(
+            cap.left + 12.0,
+            cap.bottom - 34.0,
+            cap.right - 12.0,
+            cap.bottom - 6.0,
+        );
+        let bg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(220, 68, 55, 0.14))? };
+        let fg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(180, 35, 24, 0.96))? };
+        unsafe {
+            dc.FillRoundedRectangle(&to_rounded_rect(bar, 10.0), &bg);
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                &format!("确认执行高危脚本「{title}」？Enter 确认 · Esc 取消"),
+                &self.fmt_action,
+                &fg,
+                bar,
+            )?;
+        }
         Ok(())
     }
 }
@@ -1218,6 +1376,35 @@ fn create_text_format(
         fmt.SetTextAlignment(align)?;
         fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let ellipsis = factory.CreateEllipsisTrimmingSign(&fmt)?;
+        fmt.SetTrimming(&trimming, &ellipsis)?;
+        Ok(fmt)
+    }
+}
+
+fn create_multiline_format(
+    factory: &IDWriteFactory,
+    font_size: f32,
+) -> ZephResult<IDWriteTextFormat> {
+    // SAFETY: 多行自动换行格式，用于内嵌脚本输出与译文预览。
+    unsafe {
+        let fmt = factory.CreateTextFormat(
+            w!("Microsoft YaHei UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size,
+            w!("zh-CN"),
+        )?;
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
             delimiter: 0,

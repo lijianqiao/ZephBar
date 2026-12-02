@@ -10,11 +10,9 @@
 //! 3. 支持读取 `CF_UNICODETEXT` 文本、`CF_HDROP` 文件列表及 `CF_BITMAP` 图片原始 BGRA 像素；
 //! 4. 选中历史回填时先写入剪贴板（保底必成功），归还焦点至原活跃窗口后通过 `SendInput` 尽力发送 `Ctrl+V`。
 
-#![allow(dead_code)]
-
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP,
@@ -407,9 +405,4 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
             },
         },
     }
-}
-
-#[allow(dead_code)]
-fn _keep_point() -> POINT {
-    POINT::default()
 }
