@@ -1,13 +1,14 @@
-//! 双模翻译引擎（外置 `ZDCT` 紧凑 `mmap` 离线词典 + 300ms 防抖异步在线翻译）与实时汇率更新
+//! 双模翻译引擎（外置 `ZDCT` 紧凑 `mmap` 离线词典 + 免费公共/云端大模型双轨在线翻译）与实时汇率更新
 //!
 //! 实现流程：
 //! 1. **离线极速词典 (`en_zh.zdict`)**：
 //!    - 定义紧凑只读排序索引格式 `ZDCT`（64B Header + `u32` 偏移表 + 连续 UTF-8 `word\tphonetic\tmeaning` 池），
 //!      通过 `memmap2::Mmap` 按需二分查找，实现 0ms 离线出音标与释义且零内存常驻；
 //!    - 若磁盘尚无词典文件，自动将精简开发高频种子词表写出初始 `en_zh.zdict`，用户也可替换为更大外部词库；
-//! 2. **异步在线长句翻译**：
-//!    - 支持 OpenAI 兼容 Chat Completions 与 DeepL HTTP 接口，经 `platform/http.rs` (WinHTTP) 请求，
-//!      API Key 仅从 `platform/credential.rs` 凭据管理器读取，绝不落盘进配置或日志；
+//! 2. **双轨异步在线长句翻译**：
+//!    - **免费免 Key 轨道**：优先使用 Microsoft Edge 免费翻译端点（短期匿名令牌内存缓存），失败自动回退至 MyMemory 官方公开 API；
+//!    - **云端自定义轨道**：支持 OpenAI 兼容大模型（DeepSeek/通义/OpenAI/Ollama 等）与 DeepL，API Key 仅存 Windows 凭据管理器；
+//!    - 默认 `auto` 模式下，配置了 API Key 自动走云端，未配置自动走免费公共接口，也可在设置中手动锁定；
 //! 3. **免费公开汇率缓存更新**：
 //!    - 请求 `open.er-api.com/v6/latest/USD`，写入 `%LOCALAPPDATA%\ZephBar\cache\rates.json` 供计算器使用。
 
@@ -15,6 +16,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use memmap2::Mmap;
 use serde_json::{Value, json};
@@ -219,29 +222,174 @@ pub fn build_zdict_file(path: &Path, entries: &[(&str, &str, &str)]) -> ZephResu
     Ok(())
 }
 
-/// 发起在线长句翻译（由 IO 线程调用，自动读取系统凭据管理器 API Key）
+/// 在线翻译返回结果（附带实际命中的来源引擎标签）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineTranslation {
+    pub text: String,
+    pub engine_label: String,
+}
+
+/// 翻译路由决策结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslateRoute {
+    FreePublic,
+    CloudApi,
+}
+
+/// 根据配置模式与凭据状态决定本轮走免费公共接口还是云端 API
+pub fn resolve_translate_route(mode: &str, has_api_key: bool, api_url: &str) -> TranslateRoute {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "free" => TranslateRoute::FreePublic,
+        "cloud" => TranslateRoute::CloudApi,
+        _ => {
+            if has_api_key && !api_url.trim().is_empty() {
+                TranslateRoute::CloudApi
+            } else {
+                TranslateRoute::FreePublic
+            }
+        }
+    }
+}
+
+/// 发起双轨在线长句翻译（由 IO 线程调用，自动按 `mode` 在免费公共接口与云端 API 之间择优）
 pub fn translate_online(
     text: &str,
+    mode: &str,
     provider: &str,
     api_url: &str,
     model: &str,
-) -> ZephResult<String> {
+) -> ZephResult<OnlineTranslation> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(ZephError::Init("翻译内容为空".to_string()));
-    }
-    let Some(api_key) = load_translate_api_key() else {
-        return Err(ZephError::Init(
-            "未配置在线翻译 API Key（请在设置中保存至 Windows 凭据管理器）".to_string(),
-        ));
-    };
-    if api_url.trim().is_empty() {
-        return Err(ZephError::Init("未配置在线翻译 API 地址".to_string()));
     }
 
     let is_cjk = trimmed
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+
+    let maybe_key = load_translate_api_key();
+    match resolve_translate_route(mode, maybe_key.is_some(), api_url) {
+        TranslateRoute::FreePublic => translate_free_public(trimmed, is_cjk),
+        TranslateRoute::CloudApi => {
+            let Some(api_key) = maybe_key else {
+                return Err(ZephError::Init(
+                    "当前已锁定云端翻译，请先在设置中导入 API Key 或切回自动/免费模式".to_string(),
+                ));
+            };
+            translate_cloud_api(trimmed, is_cjk, provider, api_url, model, &api_key)
+        }
+    }
+}
+
+fn translate_free_public(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
+    match translate_via_edge_free(text, is_cjk) {
+        Ok(res) => Ok(res),
+        Err(edge_err) => translate_via_mymemory(text, is_cjk).map_err(|mm_err| {
+            ZephError::Init(format!("免费翻译均不可用（{edge_err} / {mm_err}）"))
+        }),
+    }
+}
+
+fn edge_token_cache() -> &'static Mutex<Option<(String, Instant)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn fetch_edge_auth_token(force_refresh: bool) -> ZephResult<String> {
+    if !force_refresh
+        && let Ok(guard) = edge_token_cache().lock()
+        && let Some((tok, ts)) = guard.as_ref()
+        && ts.elapsed() < Duration::from_secs(480)
+    {
+        return Ok(tok.clone());
+    }
+
+    let resp = http_request(
+        "GET",
+        "https://edge.microsoft.com/translate/auth",
+        &[],
+        None,
+        6000,
+    )?;
+    if resp.status >= 400 {
+        return Err(ZephError::Init(format!("Edge Auth HTTP {}", resp.status)));
+    }
+    let token = resp.body.trim().to_string();
+    if token.is_empty() {
+        return Err(ZephError::Init("Edge 认证令牌为空".to_string()));
+    }
+    if let Ok(mut guard) = edge_token_cache().lock() {
+        *guard = Some((token.clone(), Instant::now()));
+    }
+    Ok(token)
+}
+
+fn translate_via_edge_free(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
+    let target = if is_cjk { "en" } else { "zh-Hans" };
+    let url = format!(
+        "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to={target}"
+    );
+    let payload = json!([{ "Text": text }]).to_string();
+
+    for attempt in 0..2 {
+        let token = fetch_edge_auth_token(attempt > 0)?;
+        let auth = format!("Bearer {token}");
+        let resp = http_request(
+            "POST",
+            &url,
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            Some(payload.as_bytes()),
+            8000,
+        )?;
+        if (resp.status == 401 || resp.status == 403) && attempt == 0 {
+            continue;
+        }
+        if resp.status >= 400 {
+            return Err(ZephError::Init(format!("Edge HTTP {}", resp.status)));
+        }
+        let translated = parse_edge_response(&resp.body)?;
+        return Ok(OnlineTranslation {
+            text: translated,
+            engine_label: "免费翻译 · Edge".to_string(),
+        });
+    }
+
+    Err(ZephError::Init("Edge 令牌鉴权失败".to_string()))
+}
+
+fn translate_via_mymemory(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
+    let langpair = if is_cjk { "zh-CN|en" } else { "en|zh-CN" };
+    let url = format!(
+        "https://api.mymemory.translated.net/get?q={}&langpair={}",
+        percent_encode(text),
+        percent_encode(langpair)
+    );
+    let resp = http_request("GET", &url, &[], None, 8000)?;
+    if resp.status >= 400 {
+        return Err(ZephError::Init(format!("MyMemory HTTP {}", resp.status)));
+    }
+    let translated = parse_mymemory_response(&resp.body)?;
+    Ok(OnlineTranslation {
+        text: translated,
+        engine_label: "免费翻译 · MyMemory".to_string(),
+    })
+}
+
+fn translate_cloud_api(
+    trimmed: &str,
+    is_cjk: bool,
+    provider: &str,
+    api_url: &str,
+    model: &str,
+    api_key: &str,
+) -> ZephResult<OnlineTranslation> {
+    if api_url.trim().is_empty() {
+        return Err(ZephError::Init("未配置在线翻译 API 地址".to_string()));
+    }
 
     if provider.eq_ignore_ascii_case("deepl") {
         let target_lang = if is_cjk { "EN" } else { "ZH" };
@@ -264,7 +412,10 @@ pub fn translate_online(
         if resp.status >= 400 {
             return Err(ZephError::Init(format!("DeepL HTTP {}", resp.status)));
         }
-        return parse_deepl_response(&resp.body);
+        return Ok(OnlineTranslation {
+            text: parse_deepl_response(&resp.body)?,
+            engine_label: "云端翻译 · DeepL".to_string(),
+        });
     }
 
     // 默认按 OpenAI 兼容 Chat Completions 协议请求
@@ -296,7 +447,68 @@ pub fn translate_online(
     if resp.status >= 400 {
         return Err(ZephError::Init(format!("翻译接口 HTTP {}", resp.status)));
     }
-    parse_openai_response(&resp.body)
+    Ok(OnlineTranslation {
+        text: parse_openai_response(&resp.body)?,
+        engine_label: format!("云端大模型 · {model}"),
+    })
+}
+
+/// 纯 Rust 零依赖 URL 百分号编码（RFC 3986 非保留字符原样保留）
+pub fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn parse_edge_response(body: &str) -> ZephResult<String> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| ZephError::Init(format!("解析 Edge 翻译响应失败: {e}")))?;
+    val.pointer("/0/translations/0/text")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ZephError::Init("Edge 翻译响应缺少译文".to_string()))
+}
+
+pub fn parse_mymemory_response(body: &str) -> ZephResult<String> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| ZephError::Init(format!("解析 MyMemory 响应失败: {e}")))?;
+    let status_ok = match val.get("responseStatus") {
+        Some(Value::Number(n)) => n.as_u64() == Some(200),
+        Some(Value::String(s)) => s == "200",
+        _ => false,
+    };
+    if !status_ok {
+        return Err(ZephError::Init("MyMemory 响应状态非 200".to_string()));
+    }
+    let raw = val
+        .pointer("/responseData/translatedText")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ZephError::Init("MyMemory 响应缺少译文".to_string()))?;
+    if raw.contains("QUERY LENGTH LIMIT") {
+        return Err(ZephError::Init("文本超过免费接口单次长度上限".to_string()));
+    }
+    Ok(decode_basic_html_entities(raw))
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// 刷新本地汇率缓存文件 `rates.json`
@@ -507,5 +719,37 @@ mod tests {
 
         let deepl_json = r#"{"translations":[{"text":"Hello World"}]}"#;
         assert_eq!(parse_deepl_response(deepl_json).unwrap(), "Hello World");
+
+        let edge_json = r#"[{"translations":[{"text":"并发编程","to":"zh-Hans"}]}]"#;
+        assert_eq!(parse_edge_response(edge_json).unwrap(), "并发编程");
+
+        let mm_json =
+            r#"{"responseData":{"translatedText":"Hello &quot;World&quot;"},"responseStatus":200}"#;
+        assert_eq!(parse_mymemory_response(mm_json).unwrap(), "Hello \"World\"");
+    }
+
+    #[test]
+    fn percent_encode_and_dual_track_route_should_work() {
+        assert_eq!(percent_encode("hello world"), "hello%20world");
+        assert_eq!(percent_encode("en|zh-CN"), "en%7Czh-CN");
+        assert_eq!(percent_encode("你好"), "%E4%BD%A0%E5%A5%BD");
+
+        // 自动模式：无 Key 走免费公共接口，有 Key + URL 走云端 API
+        assert_eq!(
+            resolve_translate_route("auto", false, "https://api.openai.com/v1/chat/completions"),
+            TranslateRoute::FreePublic
+        );
+        assert_eq!(
+            resolve_translate_route("auto", true, "https://api.openai.com/v1/chat/completions"),
+            TranslateRoute::CloudApi
+        );
+        assert_eq!(
+            resolve_translate_route("free", true, "https://api.openai.com/v1/chat/completions"),
+            TranslateRoute::FreePublic
+        );
+        assert_eq!(
+            resolve_translate_route("cloud", false, "https://api.openai.com/v1/chat/completions"),
+            TranslateRoute::CloudApi
+        );
     }
 }

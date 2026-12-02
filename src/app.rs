@@ -42,7 +42,9 @@ use crate::core::router::{
     supplement_file_results,
 };
 use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
-use crate::core::translate::{OfflineDictionary, refresh_exchange_rates, translate_online};
+use crate::core::translate::{
+    OfflineDictionary, OnlineTranslation, refresh_exchange_rates, translate_online,
+};
 use crate::error::{ZephError, ZephResult};
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::clipboard::{
@@ -120,6 +122,7 @@ enum IoTask {
     },
     TranslateOnline {
         query: String,
+        mode: String,
         provider: String,
         api_url: String,
         model: String,
@@ -140,7 +143,7 @@ enum IoResult {
     TranslateFinished {
         query: String,
         manual: bool,
-        result: ZephResult<String>,
+        result: ZephResult<OnlineTranslation>,
     },
     RatesUpdated(RateTable),
 }
@@ -150,7 +153,7 @@ struct SharedSearchData {
     scripts: RwLock<Vec<ScriptEntry>>,
     clipboard: RwLock<Vec<ClipRecord>>,
     offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
-    online_translation: RwLock<Option<(String, String)>>,
+    online_translation: RwLock<Option<(String, String, String)>>,
     files: Arc<TieredFileSearch>,
     latest_search_gen: AtomicU64,
 }
@@ -377,6 +380,7 @@ impl AppContext {
             cache_data_dir: self.paths.cache_data_dir.display().to_string(),
             is_portable: self.paths.is_portable,
             has_api_key: load_translate_api_key().is_some(),
+            translate_mode: cfg.translate_mode.clone(),
             translate_provider: cfg.translate_provider.clone(),
             translate_model: cfg.translate_model.clone(),
         }
@@ -613,6 +617,18 @@ impl AppContext {
                 self.run_directory_migration(false);
                 return;
             }
+            SettingsAction::CycleTranslateMode => {
+                let mut cfg = self.config_store.get().clone();
+                let (next_mode, tip) = match cfg.translate_mode.trim().to_ascii_lowercase().as_str()
+                {
+                    "free" => ("cloud", "翻译模式：仅云端 API"),
+                    "cloud" => ("auto", "翻译模式：自动（云端优先 / 免费兜底）"),
+                    _ => ("free", "翻译模式：仅免费公共接口"),
+                };
+                cfg.translate_mode = next_mode.to_string();
+                let _ = self.config_store.update(cfg);
+                toast_msg = Some(tip.to_string());
+            }
             SettingsAction::SaveApiKeyFromClipboard => {
                 if let Some(raw) = get_clipboard_text() {
                     let trimmed = raw.trim();
@@ -798,6 +814,7 @@ impl AppContext {
                 let cfg = self.config_store.get().clone();
                 let _ = self.io_tx.send(IoTask::TranslateOnline {
                     query: text,
+                    mode: cfg.translate_mode,
                     provider: cfg.translate_provider,
                     api_url: cfg.translate_api_url,
                     model: cfg.translate_model,
@@ -995,15 +1012,21 @@ impl AppContext {
                 } => match result {
                     Ok(translated) => {
                         if let Ok(mut guard) = self.shared.online_translation.write() {
-                            *guard = Some((query.clone(), translated.clone()));
+                            *guard = Some((
+                                query.clone(),
+                                translated.text.clone(),
+                                translated.engine_label.clone(),
+                            ));
                         }
                         if self.state.is_visible() {
                             if self.state.search_mode == SearchMode::Translate {
                                 let effect = self.state.on_query_changed();
                                 self.apply_effect(effect);
                             } else if manual {
-                                self.state
-                                    .show_inline_preview(format!("翻译：{query}"), translated);
+                                self.state.show_inline_preview(
+                                    format!("翻译（{}）：{query}", translated.engine_label),
+                                    translated.text,
+                                );
                                 self.start_anim_timer();
                                 self.render_now();
                             }
@@ -1412,7 +1435,7 @@ pub fn run() -> ZephResult<()> {
                     .and_then(|g| g.clone());
                 let online_pair = online_snap
                     .as_ref()
-                    .map(|(src, dst)| (src.as_str(), dst.as_str()));
+                    .map(|(src, dst, label)| (src.as_str(), dst.as_str(), label.as_str()));
 
                 let req_gen = req.generation;
                 let is_cancelled =
@@ -1520,12 +1543,13 @@ pub fn run() -> ZephResult<()> {
                         },
                         IoTask::TranslateOnline {
                             query,
+                            mode,
                             provider,
                             api_url,
                             model,
                             manual,
                         } => {
-                            let res = translate_online(&query, &provider, &api_url, &model);
+                            let res = translate_online(&query, &mode, &provider, &api_url, &model);
                             IoResult::TranslateFinished {
                                 query,
                                 manual,
@@ -1691,6 +1715,7 @@ unsafe extern "system" fn main_wnd_proc(
                         let cfg = ctx.config_store.get().clone();
                         let _ = ctx.io_tx.send(IoTask::TranslateOnline {
                             query: q,
+                            mode: cfg.translate_mode,
                             provider: cfg.translate_provider,
                             api_url: cfg.translate_api_url,
                             model: cfg.translate_model,

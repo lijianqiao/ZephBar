@@ -57,7 +57,7 @@ pub fn http_request(
 ) -> ZephResult<HttpResponse> {
     let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     let mut host_buf = [0u16; 256];
-    let mut path_buf = [0u16; 2048];
+    let mut path_buf = [0u16; 4096];
     let mut uc = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
         lpszHostName: PWSTR(host_buf.as_mut_ptr()),

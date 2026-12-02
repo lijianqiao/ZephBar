@@ -43,7 +43,9 @@ pub struct AppConfig {
     pub clipboard_max_image_mb: u64,
     /// 剪贴板监听排除应用进程名黑名单
     pub clipboard_excluded_apps: Vec<String>,
-    /// 在线翻译服务类型："openai" | "deepl" | "custom"
+    /// 在线翻译引擎策略："auto"（有密钥走云端，无密钥走免费公共接口）| "free" | "cloud"
+    pub translate_mode: String,
+    /// 云端翻译服务类型："openai" | "deepl" | "custom"
     pub translate_provider: String,
     /// 在线翻译接口 URL（API Key 严禁写在此文件，统一存 Windows 凭据管理器）
     pub translate_api_url: String,
@@ -74,6 +76,7 @@ impl Default for AppConfig {
                 "keepass.exe".to_string(),
                 "keepassxc.exe".to_string(),
             ],
+            translate_mode: "auto".to_string(),
             translate_provider: "openai".to_string(),
             translate_api_url: "https://api.openai.com/v1/chat/completions".to_string(),
             translate_model: "gpt-4o-mini".to_string(),

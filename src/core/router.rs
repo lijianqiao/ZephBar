@@ -135,7 +135,7 @@ pub struct SearchContext<'a> {
     pub clipboard_items: &'a [ClipRecord],
     pub recent_context: Option<&'a ContextSuggestion>,
     pub offline_dict: Option<&'a Arc<OfflineDictionary>>,
-    pub online_translation: Option<(&'a str, &'a str)>,
+    pub online_translation: Option<(&'a str, &'a str, &'a str)>,
     pub frecency: &'a HashMap<String, i32>,
     pub rem_base_px: f32,
     pub rates: &'a RateTable,
@@ -576,32 +576,22 @@ fn query_clipboard_items(query: &str, items: &[ClipRecord], limit: usize) -> Vec
 fn query_translate_items(
     query: &str,
     offline_dict: Option<&Arc<OfflineDictionary>>,
-    online_translation: Option<(&str, &str)>,
+    online_translation: Option<(&str, &str, &str)>,
     limit: usize,
 ) -> Vec<SearchItem> {
     if query.is_empty() {
-        return vec![SearchItem {
-            id: "tr:hint".to_string(),
-            title: "输入英文单词或长句，自动离线秒查与在线翻译".to_string(),
-            subtitle: "单词即时查内置 ZDCT 词典，长句停顿 300ms 自动在线翻译".to_string(),
-            tag: "翻译".to_string(),
-            score: 1000,
-            color_rgba: None,
-            pinned: false,
-            action: ItemAction::None,
-            sub_actions: Vec::new(),
-        }];
+        return Vec::new();
     }
 
     let mut out = Vec::new();
-    if let Some((src, translated)) = online_translation
+    if let Some((src, translated, engine_label)) = online_translation
         && src == query
     {
         out.push(SearchItem {
             id: "tr:online_ready".to_string(),
             title: translated.to_string(),
-            subtitle: "在线翻译结果 · 回车复制 · Tab 展开完整预览".to_string(),
-            tag: "在线".to_string(),
+            subtitle: format!("{engine_label} · 回车复制 · Tab 展开完整预览"),
+            tag: "译文".to_string(),
             score: 3000,
             color_rgba: None,
             pinned: false,
@@ -618,7 +608,7 @@ fn query_translate_items(
         out.push(SearchItem {
             id: "tr:online_trigger".to_string(),
             title: format!("在线翻译：{query}"),
-            subtitle: "停顿 300ms 自动请求，或按回车立即发起在线翻译".to_string(),
+            subtitle: "停顿 300ms 自动请求（免费/云端），或回车立即翻译".to_string(),
             tag: "在线".to_string(),
             score: 2000,
             color_rgba: None,
@@ -988,9 +978,10 @@ mod tests {
             _ => panic!("expected RunScript"),
         }
 
-        ctx.online_translation = Some(("hello world", "你好，世界"));
+        ctx.online_translation = Some(("hello world", "你好，世界", "免费翻译 · Edge"));
         let tr = run_search(SearchMode::Translate, "hello world", &ctx);
-        assert_eq!(tr[0].tag, "在线");
+        assert_eq!(tr[0].tag, "译文");
         assert_eq!(tr[0].title, "你好，世界");
+        assert!(tr[0].subtitle.contains("免费翻译 · Edge"));
     }
 }

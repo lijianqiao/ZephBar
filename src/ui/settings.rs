@@ -22,6 +22,7 @@ pub enum SettingsAction {
     RebuildLocalIndex,
     MigrateUserDir,
     MigrateCacheDir,
+    CycleTranslateMode,
     SaveApiKeyFromClipboard,
     DeleteApiKey,
     ClearUnpinnedClipboard,
@@ -51,6 +52,7 @@ pub struct SettingsSnapshot {
     pub cache_data_dir: String,
     pub is_portable: bool,
     pub has_api_key: bool,
+    pub translate_mode: String,
     pub translate_provider: String,
     pub translate_model: String,
 }
@@ -124,6 +126,12 @@ impl SettingsState {
                 subtitle: snap.cache_data_dir.clone(),
                 value_label: portable_tag.to_string(),
                 action: SettingsAction::MigrateCacheDir,
+            },
+            SettingsRow {
+                title: "在线翻译引擎模式".to_string(),
+                subtitle: "无 API Key 自动走免密公共翻译，配置后切换云端大模型 / DeepL".to_string(),
+                value_label: translate_mode_label(&snap.translate_mode).to_string(),
+                action: SettingsAction::CycleTranslateMode,
             },
             SettingsRow {
                 title: "在线翻译 API Key（从剪贴板导入）".to_string(),
@@ -233,6 +241,14 @@ const fn on_off(v: bool) -> &'static str {
     if v { "已开启" } else { "已关闭" }
 }
 
+fn translate_mode_label(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "free" => "仅免费公共接口",
+        "cloud" => "仅云端 API",
+        _ => "自动（云端优先 / 免费兜底）",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +265,7 @@ mod tests {
             cache_data_dir: r"C:\Users\demo\AppData\Local\ZephBar".into(),
             is_portable: false,
             has_api_key: false,
+            translate_mode: "auto".into(),
             translate_provider: "openai".into(),
             translate_model: "gpt-4o-mini".into(),
         }
@@ -258,7 +275,7 @@ mod tests {
     fn settings_state_should_scroll_and_wrap_cleanly() {
         let mut s = SettingsState::default();
         s.rebuild(&sample_snapshot());
-        assert_eq!(s.rows.len(), 13);
+        assert_eq!(s.rows.len(), 14);
         assert_eq!(s.selected, 0);
         assert_eq!(s.scroll_offset, 0);
 
