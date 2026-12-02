@@ -1,0 +1,257 @@
+//! 灵动岛逻辑像素布局与圆角命中计算
+//!
+//! 实现流程：
+//! 1. 定义固定透明合成窗口的逻辑尺寸与液态玻璃胶囊的基础排版参数；
+//! 2. 根据当前动画帧的胶囊宽高算出搜索输入区、分隔线、候选列表行与二级动作栏的精确矩形；
+//! 3. 提供圆角矩形精确命中函数 `hit_test_capsule`，用于展开态判断点击是否落在胶囊外部以立即隐藏。
+
+/// 主合成窗口固定逻辑宽度（留出左右与底部投影呼吸空间，避免 resize 闪烁）
+pub const WINDOW_LOGICAL_WIDTH: f32 = 720.0;
+/// 主合成窗口固定逻辑高度
+pub const WINDOW_LOGICAL_HEIGHT: f32 = 440.0;
+/// 胶囊距离屏幕顶部的留白（灵动岛悬浮感）
+pub const CAPSULE_TOP_MARGIN: f32 = 14.0;
+/// 展开态液态玻璃条标准逻辑宽度
+pub const CAPSULE_EXPANDED_WIDTH: f32 = 640.0;
+/// 搜索栏单行高度
+pub const SEARCH_BAR_HEIGHT: f32 = 58.0;
+/// 单条候选行高度
+pub const LIST_ROW_HEIGHT: f32 = 50.0;
+/// 列表上下内边距
+pub const LIST_PADDING_Y: f32 = 8.0;
+/// 二级动作栏高度
+pub const SUBMENU_HEIGHT: f32 = 42.0;
+/// 仅搜索栏时的胶囊圆角半径
+pub const CORNER_RADIUS_BAR: f32 = 24.0;
+/// 展开列表时的液态玻璃圆角半径
+pub const CORNER_RADIUS_EXPANDED: f32 = 22.0;
+/// 独立状态微胶囊（ToastPill）逻辑尺寸
+pub const TOAST_WIDTH: f32 = 240.0;
+pub const TOAST_HEIGHT: f32 = 38.0;
+/// Phase 1 最多同时展示的候选行数
+pub const MAX_VISIBLE_ROWS: usize = 5;
+
+/// 逻辑像素矩形
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(&self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// 灵动岛目标几何尺寸
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleTarget {
+    pub width: f32,
+    pub height: f32,
+    pub corner_radius: f32,
+}
+
+/// 某一动画帧下的完整布局区域
+#[derive(Debug, Clone)]
+pub struct IslandLayout {
+    pub capsule: RectF,
+    pub corner_radius: f32,
+    pub search_text_rect: RectF,
+    pub divider_y: Option<f32>,
+    pub row_rects: Vec<RectF>,
+    pub submenu_rect: Option<RectF>,
+}
+
+/// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸
+pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> CapsuleTarget {
+    let clamped_rows = visible_rows.min(MAX_VISIBLE_ROWS);
+    if clamped_rows == 0 {
+        return CapsuleTarget {
+            width: CAPSULE_EXPANDED_WIDTH,
+            height: SEARCH_BAR_HEIGHT,
+            corner_radius: CORNER_RADIUS_BAR,
+        };
+    }
+
+    let list_height = clamped_rows as f32 * LIST_ROW_HEIGHT + LIST_PADDING_Y * 2.0;
+    let submenu_extra = if show_submenu { SUBMENU_HEIGHT } else { 0.0 };
+    let max_capsule_height = WINDOW_LOGICAL_HEIGHT - CAPSULE_TOP_MARGIN - 16.0;
+
+    CapsuleTarget {
+        width: CAPSULE_EXPANDED_WIDTH,
+        height: (SEARCH_BAR_HEIGHT + list_height + submenu_extra).min(max_capsule_height),
+        corner_radius: CORNER_RADIUS_EXPANDED,
+    }
+}
+
+/// 根据当前弹簧插值出的宽高圆角，计算各 UI 区域矩形
+pub fn compute_frame_layout(
+    capsule_width: f32,
+    capsule_height: f32,
+    corner_radius: f32,
+    visible_rows: usize,
+    show_submenu: bool,
+) -> IslandLayout {
+    let left = (WINDOW_LOGICAL_WIDTH - capsule_width) * 0.5;
+    let capsule = RectF::from_xywh(left, CAPSULE_TOP_MARGIN, capsule_width, capsule_height);
+    let clamped_radius = corner_radius
+        .min(capsule_width * 0.5)
+        .min(capsule_height * 0.5);
+
+    // 搜索栏文本区域：左右保留 24px 呼吸留白，底部按单行搜索栏约束
+    let bar_bottom = (capsule.top + SEARCH_BAR_HEIGHT).min(capsule.bottom);
+    let search_text_rect = RectF::new(
+        capsule.left + 24.0,
+        capsule.top,
+        (capsule.right - 24.0).max(capsule.left + 24.0),
+        bar_bottom,
+    );
+
+    let clamped_rows = visible_rows.min(MAX_VISIBLE_ROWS);
+    let has_list = clamped_rows > 0 && capsule_height > SEARCH_BAR_HEIGHT + 8.0;
+    let divider_y = has_list.then_some(capsule.top + SEARCH_BAR_HEIGHT);
+
+    let mut row_rects = Vec::with_capacity(if has_list { clamped_rows } else { 0 });
+    if has_list {
+        let mut cursor_y = capsule.top + SEARCH_BAR_HEIGHT + LIST_PADDING_Y;
+        for _ in 0..clamped_rows {
+            row_rects.push(RectF::new(
+                capsule.left + 10.0,
+                cursor_y,
+                capsule.right - 10.0,
+                cursor_y + LIST_ROW_HEIGHT,
+            ));
+            cursor_y += LIST_ROW_HEIGHT;
+        }
+    }
+
+    let submenu_rect = if has_list && show_submenu {
+        let top = (capsule.bottom - SUBMENU_HEIGHT).max(capsule.top + SEARCH_BAR_HEIGHT);
+        Some(RectF::new(
+            capsule.left + 12.0,
+            top,
+            capsule.right - 12.0,
+            capsule.bottom - 6.0,
+        ))
+    } else {
+        None
+    };
+
+    IslandLayout {
+        capsule,
+        corner_radius: clamped_radius,
+        search_text_rect,
+        divider_y,
+        row_rects,
+        submenu_rect,
+    }
+}
+
+/// 判断逻辑坐标 `(x, y)` 是否命中圆角胶囊内部（精确排除四个圆角外的小三角区域）
+pub fn hit_test_capsule(capsule: RectF, corner_radius: f32, x: f32, y: f32) -> bool {
+    if !capsule.contains(x, y) {
+        return false;
+    }
+
+    let r = corner_radius
+        .max(0.0)
+        .min(capsule.width() * 0.5)
+        .min(capsule.height() * 0.5);
+    if r <= 0.0 {
+        return true;
+    }
+
+    let inner_left = capsule.left + r;
+    let inner_right = capsule.right - r;
+    let inner_top = capsule.top + r;
+    let inner_bottom = capsule.bottom - r;
+
+    let dx = if x < inner_left {
+        inner_left - x
+    } else if x > inner_right {
+        x - inner_right
+    } else {
+        0.0
+    };
+
+    let dy = if y < inner_top {
+        inner_top - y
+    } else if y > inner_bottom {
+        y - inner_bottom
+    } else {
+        0.0
+    };
+
+    dx * dx + dy * dy <= r * r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_capsule_should_grow_with_rows_and_clamp_max() {
+        let bar_only = compute_target_capsule(0, false);
+        assert_eq!(bar_only.width, CAPSULE_EXPANDED_WIDTH);
+        assert_eq!(bar_only.height, SEARCH_BAR_HEIGHT);
+
+        let three_rows = compute_target_capsule(3, false);
+        assert!(three_rows.height > bar_only.height);
+
+        let ten_rows = compute_target_capsule(10, false);
+        let five_rows = compute_target_capsule(MAX_VISIBLE_ROWS, false);
+        assert_eq!(ten_rows.height, five_rows.height);
+
+        let with_sub = compute_target_capsule(3, true);
+        assert_eq!(with_sub.height, three_rows.height + SUBMENU_HEIGHT);
+    }
+
+    #[test]
+    fn frame_layout_should_center_capsule_horizontally() {
+        let layout = compute_frame_layout(640.0, 224.0, 22.0, 3, false);
+        assert_eq!(layout.capsule.left, (WINDOW_LOGICAL_WIDTH - 640.0) * 0.5);
+        assert_eq!(layout.capsule.top, CAPSULE_TOP_MARGIN);
+        assert_eq!(layout.row_rects.len(), 3);
+        assert!(layout.divider_y.is_some());
+    }
+
+    #[test]
+    fn hit_test_capsule_should_exclude_outer_corner_pixels() {
+        let rect = RectF::from_xywh(40.0, 14.0, 640.0, 58.0);
+        // 中心点必命中
+        assert!(hit_test_capsule(rect, 24.0, 360.0, 43.0));
+        // 胶囊正下方空白区必不命中
+        assert!(!hit_test_capsule(rect, 24.0, 360.0, 120.0));
+        // 矩形左上角最顶点在圆角弧外，不应命中
+        assert!(!hit_test_capsule(rect, 24.0, 41.0, 15.0));
+    }
+}
