@@ -1,20 +1,20 @@
-//! ZephBar (闪念) 主程序入口
+//! ZephBar (闪念) 主程序与可选只读系统服务统一二进制入口
 //!
 //! 实现流程：
-//! 1. Release 模式下声明 `windows_subsystem = "windows"` 做到零黑框静默驻留；Debug 模式保留控制台便于看微秒级耗时日志；
-//! 2. 启动顺序严格遵守 Windows 原生初始化约束：
-//!    - Per-Monitor DPI V2 声明（必须在首个窗口前）；
-//!    - COM 单线程套间（STA）初始化；
-//!    - 单实例命名互斥锁检查（防重复启动抢占热键）；
-//!    - WinRT `DispatcherQueueController` 创建（`Windows.UI.Composition` 硬前提）；
-//! 3. 启动 `app::run()` 主事件循环，退出时通过 RAII 守卫按逆序释放资源。
+//! 1. 最顶部优先检查 CLI 模式参数（必须在任何 DPI/COM/互斥锁/WinRT 初始化前）：
+//!    - `--service`：作为 `ZephIndexSvc` 独立系统服务进入 Session 0，绝不加载 UI、网络、剪贴板或脚本；
+//!    - `--install-service` / `--uninstall-service`：经 UAC 提权注册或注销服务后立即退出；
+//! 2. 常规桌面启动严格遵守 Windows 原生初始化顺序：
+//!    - Per-Monitor DPI V2 → COM STA → 单实例命名互斥锁 → WinRT `DispatcherQueueController` → `app::run()`。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod core;
 mod error;
+mod ipc;
 mod platform;
+mod service;
 mod storage;
 mod ui;
 
@@ -47,6 +47,30 @@ impl Drop for ComStaGuard {
 }
 
 fn main() {
+    if let Some(mode_arg) = std::env::args().nth(1) {
+        match mode_arg.as_str() {
+            "--service" => {
+                if let Err(err) = service::run_service() {
+                    eprintln!("ZephIndexSvc 运行失败: {err}");
+                }
+                return;
+            }
+            "--install-service" => {
+                if let Err(err) = service::install_service() {
+                    eprintln!("安装服务失败: {err}");
+                }
+                return;
+            }
+            "--uninstall-service" => {
+                if let Err(err) = service::uninstall_service() {
+                    eprintln!("卸载服务失败: {err}");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
     enable_per_monitor_dpi_v2();
 
     let _com_guard = match ComStaGuard::init() {
