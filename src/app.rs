@@ -36,10 +36,10 @@ use crate::core::clipboard_mgr::{
     ContextSuggestion, RecentClipboardContext, persist_clipboard_payload,
 };
 use crate::core::files::TieredFileSearch;
-use crate::core::quick_note::append_quick_note;
+use crate::core::quick_note::{QuickNoteEntry, append_quick_note, read_recent_notes};
 use crate::core::router::{
-    ItemAction, SearchContext, SearchItem, SearchMode, SubActionKind, run_search_fast,
-    supplement_file_results,
+    ItemAction, MODE_BAR_TABS, SearchContext, SearchItem, SearchMode, SubActionKind,
+    run_search_fast, supplement_file_results,
 };
 use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
 use crate::core::translate::{
@@ -152,6 +152,7 @@ struct SharedSearchData {
     apps: RwLock<Vec<AppEntry>>,
     scripts: RwLock<Vec<ScriptEntry>>,
     clipboard: RwLock<Vec<ClipRecord>>,
+    recent_notes: RwLock<Vec<QuickNoteEntry>>,
     offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
     online_translation: RwLock<Option<(String, String, String)>>,
     files: Arc<TieredFileSearch>,
@@ -275,6 +276,7 @@ impl AppContext {
         if let Ok(mut guard) = self.shared.scripts.write() {
             *guard = scanned_scripts;
         }
+        self.refresh_recent_notes();
 
         self.kill_timer(TIMER_IDLE_TRIM);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
@@ -823,16 +825,12 @@ impl AppContext {
                 self.show_toast("正在请求在线翻译...");
             }
             ItemAction::AppendNote(note) => {
-                let target = self
-                    .config_store
-                    .get()
-                    .quick_note_path
-                    .as_ref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.paths.default_inbox_file());
+                let target = self.resolve_quick_note_path();
                 match append_quick_note(&target, &note) {
-                    Ok(_) => self.show_toast("闪念已记录到 Inbox.md"),
+                    Ok(_) => {
+                        self.refresh_recent_notes();
+                        self.show_toast("闪念已记录到 Inbox.md");
+                    }
                     Err(err) => self.show_toast(&format!("记录失败: {err}")),
                 }
             }
@@ -849,7 +847,16 @@ impl AppContext {
             ItemAction::OpenUserDataDir => {
                 let _ = open_path(&self.paths.user_data_dir, false);
             }
-            ItemAction::None => {}
+            ItemAction::OpenQuickNoteFile => {
+                let target = self.resolve_quick_note_path();
+                if !target.exists() {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&target, "");
+                }
+                let _ = open_path(&target, false);
+            }
         }
     }
 
@@ -914,6 +921,24 @@ impl AppContext {
                 self.render_now();
                 self.start_anim_timer();
             }
+        }
+    }
+
+    fn resolve_quick_note_path(&self) -> PathBuf {
+        self.config_store
+            .get()
+            .quick_note_path
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.default_inbox_file())
+    }
+
+    fn refresh_recent_notes(&self) {
+        let target = self.resolve_quick_note_path();
+        let notes = read_recent_notes(&target, 5);
+        if let Ok(mut guard) = self.shared.recent_notes.write() {
+            *guard = notes;
         }
     }
 
@@ -1130,6 +1155,15 @@ impl AppContext {
         }
 
         if is_left && self.state.mode != IslandMode::InlinePreview {
+            for (idx, pill) in layout.mode_pill_rects.iter().enumerate() {
+                if pill.contains(lx, ly)
+                    && let Some(&(mode, _)) = MODE_BAR_TABS.get(idx)
+                {
+                    let effect = self.state.set_search_mode(mode);
+                    self.apply_effect(effect);
+                    return;
+                }
+            }
             for (idx, row) in layout.row_rects.iter().enumerate() {
                 if row.contains(lx, ly) && idx < self.state.results.len() {
                     self.state.selected_index = idx;
@@ -1154,6 +1188,25 @@ impl AppContext {
             return;
         }
 
+        // Ctrl + 1 ~ Ctrl + 5 随时一键直达顶部模式选择条（搜索/计算/翻译/指令/速记）
+        if ctrl && (0x31..=0x35).contains(&vk) {
+            let idx = (vk - 0x31) as usize;
+            if let Some(&(mode, _)) = MODE_BAR_TABS.get(idx) {
+                let effect = self.state.set_search_mode(mode);
+                self.apply_effect(effect);
+                return;
+            }
+        }
+
+        let empty_for_mode_nav = !shift
+            && !ctrl
+            && self.state.input.text().is_empty()
+            && !self.state.input.has_composition()
+            && matches!(
+                self.state.mode,
+                IslandMode::ExpandedBar | IslandMode::ExpandedList
+            );
+
         let effect = match vk {
             x if x == VK_ESCAPE.0 => {
                 if self.state.input.has_composition() {
@@ -1174,12 +1227,20 @@ impl AppContext {
                 }
             }
             x if x == VK_LEFT.0 => {
-                self.state.input.move_left(shift);
-                UiEffect::Redraw
+                if empty_for_mode_nav {
+                    self.state.cycle_mode_bar(-1)
+                } else {
+                    self.state.input.move_left(shift);
+                    UiEffect::Redraw
+                }
             }
             x if x == VK_RIGHT.0 => {
-                self.state.input.move_right(shift);
-                UiEffect::Redraw
+                if empty_for_mode_nav {
+                    self.state.cycle_mode_bar(1)
+                } else {
+                    self.state.input.move_right(shift);
+                    UiEffect::Redraw
+                }
             }
             x if x == VK_HOME.0 => {
                 self.state.input.move_home(shift);
@@ -1337,10 +1398,19 @@ pub fn run() -> ZephResult<()> {
         paths.file_index_file(),
         config_store.get().index_exclude_dirs.clone(),
     ));
+    let initial_notes_path = config_store
+        .get()
+        .quick_note_path
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.default_inbox_file());
+    let initial_notes = read_recent_notes(&initial_notes_path, 5);
     let shared = Arc::new(SharedSearchData {
         apps: RwLock::new(Vec::new()),
         scripts: RwLock::new(scan_scripts(&paths.scripts_dir())),
         clipboard: RwLock::new(initial_clips),
+        recent_notes: RwLock::new(initial_notes),
         offline_dict: RwLock::new(None),
         online_translation: RwLock::new(None),
         files: Arc::clone(&file_search),
@@ -1423,6 +1493,11 @@ pub fn run() -> ZephResult<()> {
                     .read()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                let notes_snap = worker_shared
+                    .recent_notes
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let dict_snap = worker_shared
                     .offline_dict
                     .read()
@@ -1449,6 +1524,7 @@ pub fn run() -> ZephResult<()> {
                     scripts: &scripts_snap,
                     files: Some(&worker_shared.files),
                     clipboard_items: &clips_snap,
+                    recent_notes: &notes_snap,
                     recent_context: req.recent_context.as_ref(),
                     offline_dict: dict_snap.as_ref(),
                     online_translation: online_pair,

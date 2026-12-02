@@ -75,6 +75,60 @@ pub fn evaluate_query(input: &str, rem_base_px: f32, rates: &RateTable) -> Optio
     try_evaluate_math(&normalized)
 }
 
+/// 独立「计算」模式求值入口：除主结果外，对整数与裸数字自动展开十六进制 / 二进制 / 八进制卡片
+pub fn evaluate_calc_mode_items(
+    input: &str,
+    rem_base_px: f32,
+    rates: &RateTable,
+) -> Vec<CalcOutput> {
+    let normalized = normalize_calc_input(input);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    if let Some(primary) = evaluate_query(&normalized, rem_base_px, rates) {
+        let maybe_int = primary.formatted.parse::<i128>().ok();
+        out.push(primary);
+        if let Some(int_val) = maybe_int {
+            append_radix_cards(int_val, false, &mut out);
+        }
+        return out;
+    }
+
+    // 独立计算模式下输入单个整数（如 255、0xff、0b1010）也自动展示多进制换算
+    if let Some(int_val) = parse_integer_literal(&normalized) {
+        append_radix_cards(int_val, true, &mut out);
+    }
+
+    out
+}
+
+fn append_radix_cards(val: i128, include_dec: bool, out: &mut Vec<CalcOutput>) {
+    if include_dec {
+        out.push(CalcOutput {
+            formatted: val.to_string(),
+            subtitle: "十进制 (DEC) · 回车复制".to_string(),
+        });
+    }
+    if val >= 0 {
+        out.push(CalcOutput {
+            formatted: format!("0x{val:x}"),
+            subtitle: "十六进制 (HEX) · 回车复制".to_string(),
+        });
+        if val <= u32::MAX as i128 {
+            out.push(CalcOutput {
+                formatted: format!("0b{val:b}"),
+                subtitle: "二进制 (BIN) · 回车复制".to_string(),
+            });
+        }
+        out.push(CalcOutput {
+            formatted: format!("0o{val:o}"),
+            subtitle: "八进制 (OCT) · 回车复制".to_string(),
+        });
+    }
+}
+
 /// 规整用户输入：移除尾部 `=`/`＝` 并将中文输入法全角运算符与括号统一转为半角
 pub fn normalize_calc_input(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -659,6 +713,12 @@ mod tests {
                 .formatted,
             "724.00 CNY"
         );
+
+        let mode_items = evaluate_calc_mode_items("255", 16.0, &rates);
+        assert_eq!(mode_items[0].formatted, "255");
+        assert_eq!(mode_items[1].formatted, "0xff");
+        assert_eq!(mode_items[2].formatted, "0b11111111");
+        assert_eq!(mode_items[3].formatted, "0o377");
     }
 
     #[test]

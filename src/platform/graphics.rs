@@ -71,6 +71,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, implement, w};
 
+use crate::core::router::MODE_BAR_TABS;
 use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
     IslandLayout, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF, TOAST_HEIGHT, TOAST_WIDTH,
@@ -480,6 +481,7 @@ impl LiquidGlassRenderer {
                 if state.mode == IslandMode::InlinePreview {
                     self.draw_inline_preview(&dc, &layout, state)?;
                 } else {
+                    self.draw_mode_bar(&dc, &layout, state)?;
                     self.draw_candidate_list(&dc, &layout, state)?;
                     self.draw_submenu(&dc, &layout, state)?;
                     if let Some(pending) = &state.pending_confirm {
@@ -663,8 +665,8 @@ impl LiquidGlassRenderer {
 
         let snap = state.input.display_snapshot();
         if snap.text.is_empty() {
-            // 空态仅放克制占位，不堆砌标语
-            let placeholder_w: Vec<u16> = "闪念...".encode_utf16().collect();
+            // 空态按当前模式展示极简占位符，不堆砌标语
+            let placeholder_w: Vec<u16> = state.search_mode.placeholder().encode_utf16().collect();
             let placeholder_brush = unsafe { create_solid_brush(dc, self.theme.text_placeholder)? };
             let text_layout: IDWriteTextLayout = unsafe {
                 self.dwrite_factory.CreateTextLayout(
@@ -807,6 +809,70 @@ impl LiquidGlassRenderer {
             y: (caret_top * scale).round() as i32,
             line_height: (26.0 * scale).round() as i32,
         }))
+    }
+
+    /// 绘制搜索框下方的极简模式选择胶囊条（搜索 · 计算 · 翻译 · 指令 · 速记）
+    unsafe fn draw_mode_bar(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+    ) -> ZephResult<()> {
+        if layout.mode_pill_rects.is_empty() {
+            return Ok(());
+        }
+
+        let active_idx = state.search_mode.mode_bar_index();
+        let active_bg =
+            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))? };
+        let active_border =
+            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.30))? };
+        let active_text = unsafe { create_solid_brush(dc, self.theme.caret)? };
+
+        let idle_bg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))? };
+        let idle_border =
+            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(15, 23, 42, 0.06))? };
+        let idle_text = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+
+        for (idx, (pill_rect, &(_, label))) in layout
+            .mode_pill_rects
+            .iter()
+            .zip(MODE_BAR_TABS.iter())
+            .enumerate()
+        {
+            if pill_rect.bottom > layout.capsule.bottom - 2.0 {
+                break;
+            }
+            let is_active = active_idx == Some(idx);
+            let rr = to_rounded_rect(*pill_rect, 10.0);
+            unsafe {
+                if is_active {
+                    dc.FillRoundedRectangle(&rr, &active_bg);
+                    dc.DrawRoundedRectangle(&rr, &active_border, 0.8, None);
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        label,
+                        &self.fmt_action,
+                        &active_text,
+                        *pill_rect,
+                    )?;
+                } else {
+                    dc.FillRoundedRectangle(&rr, &idle_bg);
+                    dc.DrawRoundedRectangle(&rr, &idle_border, 0.6, None);
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        label,
+                        &self.fmt_action,
+                        &idle_text,
+                        *pill_rect,
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// 绘制候选列表（细分隔线、选中微光胶囊、标题/副标题与右侧标签）

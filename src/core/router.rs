@@ -10,35 +10,72 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::core::apps::{AppEntry, AppLaunchTarget};
-use crate::core::calc::{RateTable, evaluate_query};
+use crate::core::calc::{RateTable, evaluate_calc_mode_items, evaluate_query};
 use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::fuzzy_match_score;
+use crate::core::quick_note::QuickNoteEntry;
 use crate::core::scripts::{ScriptEntry, ScriptMode};
 use crate::core::translate::OfflineDictionary;
 use crate::storage::db::{ClipKind, ClipRecord};
 use crate::ui::theme::ColorRgba;
 
-/// 搜索模式（对应输入框左侧前缀胶囊）
+/// 搜索模式（对应顶部模式选择胶囊条与前缀指令）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
     Global,
     Files,
     Dirs,
+    Calc,
     Translate,
+    Commands,
     Clipboard,
     QuickNote,
 }
 
+/// 呼出界面顶部常驻展示的 5 枚模式选择胶囊
+pub const MODE_BAR_TABS: &[(SearchMode, &str)] = &[
+    (SearchMode::Global, "搜索"),
+    (SearchMode::Calc, "计算"),
+    (SearchMode::Translate, "翻译"),
+    (SearchMode::Commands, "指令"),
+    (SearchMode::QuickNote, "速记"),
+];
+
 impl SearchMode {
-    pub const fn badge_label(self) -> Option<&'static str> {
+    /// 仅对未出现在 5 枚顶部模式条中的子模式展示输入框内联前缀胶囊，避免视觉重复
+    pub const fn inline_badge_label(self) -> Option<&'static str> {
         match self {
-            Self::Global => None,
             Self::Files => Some("文件"),
             Self::Dirs => Some("文件夹"),
-            Self::Translate => Some("翻译"),
             Self::Clipboard => Some("剪贴板"),
-            Self::QuickNote => Some("闪念"),
+            Self::Global | Self::Calc | Self::Translate | Self::Commands | Self::QuickNote => None,
+        }
+    }
+
+    /// 各模式对应的极简输入框占位符
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Global => "闪念...",
+            Self::Files => "搜索文件...",
+            Self::Dirs => "搜索文件夹...",
+            Self::Calc => "1 + 1 =",
+            Self::Translate => "中英互译...",
+            Self::Commands => "执行指令或脚本...",
+            Self::Clipboard => "搜索剪贴板历史...",
+            Self::QuickNote => "输入速记，回车保存...",
+        }
+    }
+
+    /// 映射到顶部模式选择条中应高亮的标签索引
+    pub const fn mode_bar_index(self) -> Option<usize> {
+        match self {
+            Self::Global | Self::Files | Self::Dirs => Some(0),
+            Self::Calc => Some(1),
+            Self::Translate => Some(2),
+            Self::Commands => Some(3),
+            Self::QuickNote => Some(4),
+            Self::Clipboard => None,
         }
     }
 }
@@ -72,7 +109,7 @@ pub enum ItemAction {
     OpenSettings,
     TriggerRebuildIndex,
     OpenUserDataDir,
-    None,
+    OpenQuickNoteFile,
 }
 
 /// 选中条目的二级动作（按 Tab / Ctrl+Enter 展开）
@@ -114,8 +151,11 @@ pub fn parse_prefix(raw: &str) -> Option<(SearchMode, &str)> {
     let prefixes: &[(&str, SearchMode)] = &[
         ("f ", SearchMode::Files),
         ("dir ", SearchMode::Dirs),
+        ("calc ", SearchMode::Calc),
         ("tr ", SearchMode::Translate),
         ("fy ", SearchMode::Translate),
+        ("> ", SearchMode::Commands),
+        ("cmd ", SearchMode::Commands),
         ("cc ", SearchMode::Clipboard),
         ("n ", SearchMode::QuickNote),
     ];
@@ -133,6 +173,7 @@ pub struct SearchContext<'a> {
     pub scripts: &'a [ScriptEntry],
     pub files: Option<&'a Arc<TieredFileSearch>>,
     pub clipboard_items: &'a [ClipRecord],
+    pub recent_notes: &'a [QuickNoteEntry],
     pub recent_context: Option<&'a ContextSuggestion>,
     pub offline_dict: Option<&'a Arc<OfflineDictionary>>,
     pub online_translation: Option<(&'a str, &'a str, &'a str)>,
@@ -165,28 +206,36 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
     let trimmed = query.trim();
 
     match mode {
-        SearchMode::QuickNote => {
-            let note_title = if trimmed.is_empty() {
-                "输入闪念内容后回车，自动追加至 Inbox.md".to_string()
-            } else {
-                format!("记录闪念：{trimmed}")
-            };
-            return FastSearchResult {
-                items: vec![SearchItem {
-                    id: "quick_note".to_string(),
-                    title: note_title,
-                    subtitle: "回车带时间戳追加写入本地 Markdown 笔记".to_string(),
-                    tag: "闪念".to_string(),
-                    score: 2000,
+        SearchMode::Calc => {
+            let items = evaluate_calc_mode_items(trimmed, ctx.rem_base_px, ctx.rates)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, out)| SearchItem {
+                    id: format!("calc:{idx}"),
+                    title: out.formatted.clone(),
+                    subtitle: out.subtitle,
+                    tag: if idx == 0 { "计算" } else { "进制" }.to_string(),
+                    score: 5000 - idx as i32 * 10,
                     color_rgba: None,
                     pinned: false,
-                    action: if trimmed.is_empty() {
-                        ItemAction::None
-                    } else {
-                        ItemAction::AppendNote(trimmed.to_string())
-                    },
+                    action: ItemAction::CopyText(out.formatted),
                     sub_actions: Vec::new(),
-                }],
+                })
+                .collect();
+            return FastSearchResult {
+                items,
+                need_file_supplement: false,
+            };
+        }
+        SearchMode::Commands => {
+            return FastSearchResult {
+                items: query_command_items(trimmed, ctx.scripts, ctx.frecency, ctx.limit),
+                need_file_supplement: false,
+            };
+        }
+        SearchMode::QuickNote => {
+            return FastSearchResult {
+                items: query_quick_note_items(trimmed, ctx.recent_notes, ctx.limit),
                 need_file_supplement: false,
             };
         }
@@ -785,12 +834,18 @@ fn query_file_items_cancellable(
         .collect()
 }
 
-fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
-    let builtins = [
+fn builtin_command_defs() -> [(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    ItemAction,
+); 4] {
+    [
         (
             "cmd:settings",
             "ZephBar 设置",
-            "打开偏好设置与全盘索引管理 (settings)",
+            "偏好设置、翻译引擎、全盘服务与目录迁移 (settings)",
             "settings 设置",
             ItemAction::OpenSettings,
         ),
@@ -802,15 +857,24 @@ fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
             ItemAction::TriggerRebuildIndex,
         ),
         (
+            "cmd:inbox",
+            "打开速记本 Inbox.md",
+            "查看或编辑所有本地闪念速记条目 (inbox)",
+            "inbox note 速记 闪念",
+            ItemAction::OpenQuickNoteFile,
+        ),
+        (
             "cmd:datadir",
             "打开配置与脚本目录",
             "在资源管理器中查看 config.toml 与 scripts/ (config)",
             "config datadir 配置目录",
             ItemAction::OpenUserDataDir,
         ),
-    ];
+    ]
+}
 
-    for (id, title, subtitle, keywords, action) in builtins {
+fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
+    for (id, title, subtitle, keywords, action) in builtin_command_defs() {
         if let Some(s) =
             fuzzy_match_score(query, keywords).or_else(|| fuzzy_match_score(query, title))
             && s >= 450
@@ -830,6 +894,138 @@ fn append_builtin_commands(query: &str, out: &mut Vec<SearchItem>) {
     }
 }
 
+fn query_command_items(
+    query: &str,
+    scripts: &[ScriptEntry],
+    frecency: &HashMap<String, i32>,
+    limit: usize,
+) -> Vec<SearchItem> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        for (idx, (id, title, subtitle, _, action)) in
+            builtin_command_defs().into_iter().enumerate()
+        {
+            out.push(SearchItem {
+                id: id.to_string(),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                tag: "指令".to_string(),
+                score: 2000 - idx as i32 * 10,
+                color_rgba: None,
+                pinned: false,
+                action,
+                sub_actions: Vec::new(),
+            });
+        }
+        for (idx, script) in scripts.iter().enumerate() {
+            let bonus = frecency.get(&script.id).copied().unwrap_or(0);
+            let mode_label = match script.mode {
+                ScriptMode::Silent => "静默执行",
+                ScriptMode::Inline => "内嵌输出",
+            };
+            out.push(SearchItem {
+                id: script.id.clone(),
+                title: script.title.clone(),
+                subtitle: format!("{mode_label} · {}", script.path.display()),
+                tag: "脚本".to_string(),
+                score: 1500 + bonus - idx as i32 * 5,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::RunScript {
+                    path: script.path.clone(),
+                    title: script.title.clone(),
+                    ext: script.ext.clone(),
+                    mode: script.mode,
+                    accepts_args: script.accepts_args,
+                    user_args: None,
+                    confirm: script.require_confirm,
+                },
+                sub_actions: vec![
+                    SubActionItem {
+                        label: "定位脚本".to_string(),
+                        action: SubActionKind::RevealInExplorer(script.path.clone()),
+                    },
+                    SubActionItem {
+                        label: "复制路径".to_string(),
+                        action: SubActionKind::CopyPath(script.path.display().to_string()),
+                    },
+                ],
+            });
+        }
+    } else {
+        append_builtin_commands(query, &mut out);
+        append_script_items(query, scripts, frecency, &mut out);
+    }
+
+    out.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    out.truncate(limit);
+    out
+}
+
+fn query_quick_note_items(
+    query: &str,
+    recent_notes: &[QuickNoteEntry],
+    limit: usize,
+) -> Vec<SearchItem> {
+    let mut out = Vec::new();
+    if !query.is_empty() {
+        out.push(SearchItem {
+            id: "quick_note:save".to_string(),
+            title: format!("保存速记：{query}"),
+            subtitle: "回车附带时间戳追加写入 Inbox.md".to_string(),
+            tag: "速记".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::AppendNote(query.to_string()),
+            sub_actions: Vec::new(),
+        });
+    }
+
+    let max_recent = if query.is_empty() { 4 } else { 3 };
+    for (idx, note) in recent_notes.iter().take(max_recent).enumerate() {
+        let subtitle = if note.timestamp.is_empty() {
+            "最近记录 · 回车复制".to_string()
+        } else {
+            format!("{} · 回车复制", note.timestamp)
+        };
+        out.push(SearchItem {
+            id: format!("quick_note:recent:{idx}"),
+            title: note.body.clone(),
+            subtitle,
+            tag: "记录".to_string(),
+            score: 2000 - idx as i32 * 10,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(note.body.clone()),
+            sub_actions: vec![SubActionItem {
+                label: "全文预览".to_string(),
+                action: SubActionKind::ShowPreview {
+                    title: "速记详情".to_string(),
+                    text: note.body.clone(),
+                },
+            }],
+        });
+    }
+
+    if query.is_empty() {
+        out.push(SearchItem {
+            id: "quick_note:open_file".to_string(),
+            title: "打开速记本 Inbox.md".to_string(),
+            subtitle: "使用默认编辑器查看全部 Markdown 速记".to_string(),
+            tag: "文件".to_string(),
+            score: 1000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::OpenQuickNoteFile,
+            sub_actions: Vec::new(),
+        });
+    }
+
+    out.truncate(limit);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +1040,7 @@ mod tests {
             scripts: &[],
             files: None,
             clipboard_items: &[],
+            recent_notes: &[],
             recent_context: None,
             offline_dict: None,
             online_translation: None,
@@ -983,5 +1180,29 @@ mod tests {
         assert_eq!(tr[0].tag, "译文");
         assert_eq!(tr[0].title, "你好，世界");
         assert!(tr[0].subtitle.contains("免费翻译 · Edge"));
+
+        // 独立「指令」模式空态自动列出内置指令与自定义脚本
+        let cmd_empty = run_search(SearchMode::Commands, "", &ctx);
+        assert!(cmd_empty.iter().any(|i| i.id == "cmd:settings"));
+        assert!(cmd_empty.iter().any(|i| i.id == "script:flush"));
+
+        // 独立「计算」模式支持 1+1= 与多进制输出
+        let calc_res = run_search(SearchMode::Calc, "1+1=", &ctx);
+        assert_eq!(calc_res[0].title, "2");
+        assert!(calc_res.iter().any(|i| i.title == "0x2"));
+
+        // 独立「速记」模式空态展示最近记录与打开 Inbox.md 入口
+        let notes = vec![QuickNoteEntry {
+            timestamp: "2026-12-02 23:00:00".into(),
+            body: "检查发版日志".into(),
+        }];
+        ctx.recent_notes = &notes;
+        let qn_empty = run_search(SearchMode::QuickNote, "", &ctx);
+        assert_eq!(qn_empty[0].title, "检查发版日志");
+        assert!(
+            qn_empty
+                .iter()
+                .any(|i| matches!(i.action, ItemAction::OpenQuickNoteFile))
+        );
     }
 }

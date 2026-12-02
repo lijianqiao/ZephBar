@@ -14,9 +14,57 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::error::{ZephError, ZephResult};
 
+/// 单条已落盘的闪念记录（供速记模式空态展示与一键复制）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickNoteEntry {
+    pub timestamp: String,
+    pub body: String,
+}
+
 /// 格式化单条闪念 Markdown 行
 pub fn format_note_line(timestamp: &str, note: &str) -> String {
     format!("- [{timestamp}] {}\n", note.trim())
+}
+
+/// 读取本地 `Inbox.md` 中最新的若干条闪念记录（按时间倒序返回，文件不存在时返回空切片）
+pub fn read_recent_notes(target_path: &Path, limit: usize) -> Vec<QuickNoteEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(content) = fs::read_to_string(target_path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(limit)
+        .map(parse_note_line)
+        .collect()
+}
+
+fn parse_note_line(line: &str) -> QuickNoteEntry {
+    let stripped = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim();
+    if let Some(rest) = stripped.strip_prefix('[')
+        && let Some((ts, body)) = rest.split_once(']')
+    {
+        let clean_body = body.trim();
+        if !clean_body.is_empty() {
+            return QuickNoteEntry {
+                timestamp: ts.trim().to_string(),
+                body: clean_body.to_string(),
+            };
+        }
+    }
+    QuickNoteEntry {
+        timestamp: String::new(),
+        body: stripped.to_string(),
+    }
 }
 
 /// 获取本地时间字符串 `YYYY-MM-DD HH:MM:SS`
@@ -76,6 +124,12 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], format!("- [{ts1}] 下午三点记得确认服务器续费"));
         assert_eq!(lines[1], format!("- [{ts2}] 整理 ZephBar 发布清单"));
+
+        let recent = read_recent_notes(&inbox, 5);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].body, "整理 ZephBar 发布清单");
+        assert_eq!(recent[0].timestamp, ts2);
+        assert_eq!(recent[1].body, "下午三点记得确认服务器续费");
 
         let _ = fs::remove_dir_all(&dir);
     }

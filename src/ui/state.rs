@@ -7,11 +7,11 @@
 //! 4. 维护搜索请求自增版本号 `generation: u64`，丢弃慢到来的过期异步结果并驱动所有外部 `UiEffect`。
 
 use crate::core::router::{
-    ItemAction, SearchItem, SearchMode, SubActionItem, SubActionKind, parse_prefix,
+    ItemAction, MODE_BAR_TABS, SearchItem, SearchMode, SubActionItem, SubActionKind, parse_prefix,
 };
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
-    CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, SEARCH_BAR_HEIGHT, compute_target_capsule,
+    CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, HEADER_TOTAL_HEIGHT, compute_target_capsule,
     compute_target_preview, compute_target_settings,
 };
 use crate::ui::settings::{SettingsAction, SettingsSnapshot, SettingsState};
@@ -121,7 +121,7 @@ impl IslandState {
     }
 
     pub fn prefix_label(&self) -> Option<&'static str> {
-        self.search_mode.badge_label()
+        self.search_mode.inline_badge_label()
     }
 
     pub fn active_sub_actions(&self) -> &[SubActionItem] {
@@ -146,10 +146,34 @@ impl IslandState {
         self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
         self.springs.set_targets(
             CAPSULE_EXPANDED_WIDTH,
-            SEARCH_BAR_HEIGHT,
+            HEADER_TOTAL_HEIGHT,
             CORNER_RADIUS_BAR,
             1.0,
         );
+    }
+
+    /// 切换顶部模式选择胶囊（保留当前输入文本并立即以新模式重搜）
+    pub fn set_search_mode(&mut self, next_mode: SearchMode) -> UiEffect {
+        if self.mode == IslandMode::Hidden || self.mode == IslandMode::Settings {
+            return UiEffect::None;
+        }
+        self.pending_confirm = None;
+        if self.mode == IslandMode::InlinePreview || self.mode == IslandMode::SubMenu {
+            self.mode = IslandMode::ExpandedBar;
+        }
+        self.search_mode = next_mode;
+        self.selected_index = 0;
+        self.selected_action = 0;
+        self.on_query_changed()
+    }
+
+    /// 按偏移量循环切换 5 枚主模式胶囊（搜索 ↔ 计算 ↔ 翻译 ↔ 指令 ↔ 速记）
+    pub fn cycle_mode_bar(&mut self, delta: isize) -> UiEffect {
+        let len = MODE_BAR_TABS.len() as isize;
+        let cur = self.search_mode.mode_bar_index().unwrap_or(0) as isize;
+        let next_idx = ((cur + delta) % len + len) % len;
+        let target_mode = MODE_BAR_TABS[next_idx as usize].0;
+        self.set_search_mode(target_mode)
     }
 
     /// 独立剪贴板热键（Ctrl + Shift + V）直达剪贴板流模式
@@ -324,7 +348,9 @@ impl IslandState {
     pub fn on_key_tab(&mut self) -> UiEffect {
         self.pending_confirm = None;
         match self.mode {
-            IslandMode::ExpandedList if !self.active_sub_actions().is_empty() => {
+            IslandMode::ExpandedList
+                if !self.input.text().is_empty() && !self.active_sub_actions().is_empty() =>
+            {
                 self.selected_action = 0;
                 self.mode = IslandMode::SubMenu;
                 self.sync_spring_targets();
@@ -335,6 +361,7 @@ impl IslandState {
                 self.selected_action = (self.selected_action + 1) % len;
                 UiEffect::Redraw
             }
+            IslandMode::ExpandedBar | IslandMode::ExpandedList => self.cycle_mode_bar(1),
             _ => UiEffect::None,
         }
     }
@@ -388,7 +415,6 @@ impl IslandState {
                     return UiEffect::None;
                 };
                 match &item.action {
-                    ItemAction::None => return UiEffect::None,
                     ItemAction::RunScript {
                         title,
                         confirm: true,
@@ -645,5 +671,37 @@ mod tests {
             } => assert_eq!(s, "line1\nline2"),
             other => panic!("expected CopyText, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mode_bar_switching_should_preserve_input_and_cycle_cleanly() {
+        let mut state = IslandState::new();
+        state.open();
+        assert_eq!(state.search_mode, SearchMode::Global);
+
+        // 空输入按 Tab 依次切换：搜索 -> 计算 -> 翻译 -> 指令 -> 速记 -> 搜索
+        let _ = state.on_key_tab();
+        assert_eq!(state.search_mode, SearchMode::Calc);
+        let _ = state.on_key_tab();
+        assert_eq!(state.search_mode, SearchMode::Translate);
+        let _ = state.on_key_tab();
+        assert_eq!(state.search_mode, SearchMode::Commands);
+        let _ = state.on_key_tab();
+        assert_eq!(state.search_mode, SearchMode::QuickNote);
+        let _ = state.on_key_tab();
+        assert_eq!(state.search_mode, SearchMode::Global);
+
+        // 带文本点击切换模式时应保留文本并用新模式重搜
+        state.input.insert_str("concurrency");
+        let effect = state.set_search_mode(SearchMode::Translate);
+        assert_eq!(state.search_mode, SearchMode::Translate);
+        assert_eq!(state.input.text(), "concurrency");
+        assert!(matches!(
+            effect,
+            UiEffect::DispatchSearch {
+                mode: SearchMode::Translate,
+                ..
+            }
+        ));
     }
 }

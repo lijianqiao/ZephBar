@@ -7,14 +7,18 @@
 
 /// 主合成窗口固定逻辑宽度（留出左右与底部投影呼吸空间，避免 resize 闪烁）
 pub const WINDOW_LOGICAL_WIDTH: f32 = 720.0;
-/// 主合成窗口固定逻辑高度
-pub const WINDOW_LOGICAL_HEIGHT: f32 = 440.0;
+/// 主合成窗口固定逻辑高度（留足搜索栏 + 模式胶囊条 + 5 条候选 + 二级动作栏空间）
+pub const WINDOW_LOGICAL_HEIGHT: f32 = 496.0;
 /// 胶囊距离屏幕顶部的留白（灵动岛悬浮感）
 pub const CAPSULE_TOP_MARGIN: f32 = 14.0;
 /// 展开态液态玻璃条标准逻辑宽度
 pub const CAPSULE_EXPANDED_WIDTH: f32 = 640.0;
 /// 搜索栏单行高度
 pub const SEARCH_BAR_HEIGHT: f32 = 58.0;
+/// 顶部模式选择胶囊条高度（搜索 · 计算 · 翻译 · 指令 · 速记）
+pub const MODE_BAR_HEIGHT: f32 = 36.0;
+/// 搜索栏 + 模式选择条合并头部高度
+pub const HEADER_TOTAL_HEIGHT: f32 = SEARCH_BAR_HEIGHT + MODE_BAR_HEIGHT;
 /// 单条候选行高度
 pub const LIST_ROW_HEIGHT: f32 = 50.0;
 /// 列表上下内边距
@@ -94,6 +98,8 @@ pub struct IslandLayout {
     pub corner_radius: f32,
     pub prefix_pill_rect: Option<RectF>,
     pub search_text_rect: RectF,
+    /// 搜索框下方的 5 枚模式选择胶囊区域（搜索 / 计算 / 翻译 / 指令 / 速记）
+    pub mode_pill_rects: Vec<RectF>,
     pub divider_y: Option<f32>,
     pub row_rects: Vec<RectF>,
     pub submenu_rect: Option<RectF>,
@@ -105,7 +111,7 @@ pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> Capsul
     if clamped_rows == 0 {
         return CapsuleTarget {
             width: CAPSULE_EXPANDED_WIDTH,
-            height: SEARCH_BAR_HEIGHT,
+            height: HEADER_TOTAL_HEIGHT,
             corner_radius: CORNER_RADIUS_BAR,
         };
     }
@@ -116,7 +122,7 @@ pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> Capsul
 
     CapsuleTarget {
         width: CAPSULE_EXPANDED_WIDTH,
-        height: (SEARCH_BAR_HEIGHT + list_height + submenu_extra).min(max_capsule_height),
+        height: (HEADER_TOTAL_HEIGHT + list_height + submenu_extra).min(max_capsule_height),
         corner_radius: CORNER_RADIUS_EXPANDED,
     }
 }
@@ -210,13 +216,33 @@ pub fn compute_frame_layout(
         bar_bottom,
     );
 
+    // 搜索栏下方的极简模式选择胶囊条（5 枚等宽圆角胶囊，呼出即可点击切换）
+    let mut mode_pill_rects = Vec::new();
+    if capsule_height >= HEADER_TOTAL_HEIGHT - 8.0 && capsule_width >= 380.0 {
+        const MODE_TAB_COUNT: usize = 5;
+        let pill_w = 60.0f32;
+        let pill_h = 26.0f32;
+        let gap = 8.0f32;
+        let start_x = capsule.left + 20.0;
+        let pill_y = capsule.top + SEARCH_BAR_HEIGHT + 2.0;
+        mode_pill_rects.reserve(MODE_TAB_COUNT);
+        for i in 0..MODE_TAB_COUNT {
+            mode_pill_rects.push(RectF::from_xywh(
+                start_x + i as f32 * (pill_w + gap),
+                pill_y,
+                pill_w,
+                pill_h,
+            ));
+        }
+    }
+
     let clamped_rows = visible_rows.min(MAX_VISIBLE_ROWS);
-    let has_list = clamped_rows > 0 && capsule_height > SEARCH_BAR_HEIGHT + 8.0;
-    let divider_y = has_list.then_some(capsule.top + SEARCH_BAR_HEIGHT);
+    let has_list = clamped_rows > 0 && capsule_height > HEADER_TOTAL_HEIGHT + 8.0;
+    let divider_y = has_list.then_some(capsule.top + HEADER_TOTAL_HEIGHT);
 
     let mut row_rects = Vec::with_capacity(if has_list { clamped_rows } else { 0 });
     if has_list {
-        let mut cursor_y = capsule.top + SEARCH_BAR_HEIGHT + LIST_PADDING_Y;
+        let mut cursor_y = capsule.top + HEADER_TOTAL_HEIGHT + LIST_PADDING_Y;
         for _ in 0..clamped_rows {
             row_rects.push(RectF::new(
                 capsule.left + 10.0,
@@ -229,7 +255,7 @@ pub fn compute_frame_layout(
     }
 
     let submenu_rect = if has_list && show_submenu {
-        let top = (capsule.bottom - SUBMENU_HEIGHT).max(capsule.top + SEARCH_BAR_HEIGHT);
+        let top = (capsule.bottom - SUBMENU_HEIGHT).max(capsule.top + HEADER_TOTAL_HEIGHT);
         Some(RectF::new(
             capsule.left + 12.0,
             top,
@@ -245,6 +271,7 @@ pub fn compute_frame_layout(
         corner_radius: clamped_radius,
         prefix_pill_rect,
         search_text_rect,
+        mode_pill_rects,
         divider_y,
         row_rects,
         submenu_rect,
@@ -297,7 +324,7 @@ mod tests {
     fn target_capsule_should_grow_with_rows_and_clamp_max() {
         let bar_only = compute_target_capsule(0, false);
         assert_eq!(bar_only.width, CAPSULE_EXPANDED_WIDTH);
-        assert_eq!(bar_only.height, SEARCH_BAR_HEIGHT);
+        assert_eq!(bar_only.height, HEADER_TOTAL_HEIGHT);
 
         let three_rows = compute_target_capsule(3, false);
         assert!(three_rows.height > bar_only.height);
@@ -312,9 +339,10 @@ mod tests {
 
     #[test]
     fn frame_layout_should_center_capsule_horizontally() {
-        let layout = compute_frame_layout(640.0, 224.0, 22.0, 3, false, None);
+        let layout = compute_frame_layout(640.0, 260.0, 22.0, 3, false, None);
         assert_eq!(layout.capsule.left, (WINDOW_LOGICAL_WIDTH - 640.0) * 0.5);
         assert_eq!(layout.capsule.top, CAPSULE_TOP_MARGIN);
+        assert_eq!(layout.mode_pill_rects.len(), 5);
         assert_eq!(layout.row_rects.len(), 3);
         assert!(layout.divider_y.is_some());
     }
