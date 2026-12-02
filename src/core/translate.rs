@@ -6,7 +6,7 @@
 //!      通过 `memmap2::Mmap` 按需二分查找，实现 0ms 离线出音标与释义且零内存常驻；
 //!    - 若磁盘尚无词典文件，自动将精简开发高频种子词表写出初始 `en_zh.zdict`，用户也可替换为更大外部词库；
 //! 2. **双轨异步在线长句翻译**：
-//!    - **免费免 Key 轨道**：优先使用 Microsoft Edge 免费翻译端点（短期匿名令牌内存缓存），失败自动回退至 MyMemory 官方公开 API；
+//!    - **免费免 Key 轨道**：直接请求 MyMemory 官方公开 REST 翻译接口（零密钥、支持中英互译）；
 //!    - **云端自定义轨道**：支持 OpenAI 兼容大模型（DeepSeek/通义/OpenAI/Ollama 等）与 DeepL，API Key 仅存 Windows 凭据管理器；
 //!    - 默认 `auto` 模式下，配置了 API Key 自动走云端，未配置自动走免费公共接口，也可在设置中手动锁定；
 //! 3. **免费公开汇率缓存更新**：
@@ -16,8 +16,6 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use memmap2::Mmap;
 use serde_json::{Value, json};
@@ -283,82 +281,7 @@ pub fn translate_online(
 }
 
 fn translate_free_public(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
-    match translate_via_edge_free(text, is_cjk) {
-        Ok(res) => Ok(res),
-        Err(edge_err) => translate_via_mymemory(text, is_cjk).map_err(|mm_err| {
-            ZephError::Init(format!("免费翻译均不可用（{edge_err} / {mm_err}）"))
-        }),
-    }
-}
-
-fn edge_token_cache() -> &'static Mutex<Option<(String, Instant)>> {
-    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn fetch_edge_auth_token(force_refresh: bool) -> ZephResult<String> {
-    if !force_refresh
-        && let Ok(guard) = edge_token_cache().lock()
-        && let Some((tok, ts)) = guard.as_ref()
-        && ts.elapsed() < Duration::from_secs(480)
-    {
-        return Ok(tok.clone());
-    }
-
-    let resp = http_request(
-        "GET",
-        "https://edge.microsoft.com/translate/auth",
-        &[],
-        None,
-        6000,
-    )?;
-    if resp.status >= 400 {
-        return Err(ZephError::Init(format!("Edge Auth HTTP {}", resp.status)));
-    }
-    let token = resp.body.trim().to_string();
-    if token.is_empty() {
-        return Err(ZephError::Init("Edge 认证令牌为空".to_string()));
-    }
-    if let Ok(mut guard) = edge_token_cache().lock() {
-        *guard = Some((token.clone(), Instant::now()));
-    }
-    Ok(token)
-}
-
-fn translate_via_edge_free(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
-    let target = if is_cjk { "en" } else { "zh-Hans" };
-    let url = format!(
-        "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to={target}"
-    );
-    let payload = json!([{ "Text": text }]).to_string();
-
-    for attempt in 0..2 {
-        let token = fetch_edge_auth_token(attempt > 0)?;
-        let auth = format!("Bearer {token}");
-        let resp = http_request(
-            "POST",
-            &url,
-            &[
-                ("Authorization", &auth),
-                ("Content-Type", "application/json"),
-            ],
-            Some(payload.as_bytes()),
-            8000,
-        )?;
-        if (resp.status == 401 || resp.status == 403) && attempt == 0 {
-            continue;
-        }
-        if resp.status >= 400 {
-            return Err(ZephError::Init(format!("Edge HTTP {}", resp.status)));
-        }
-        let translated = parse_edge_response(&resp.body)?;
-        return Ok(OnlineTranslation {
-            text: translated,
-            engine_label: "免费翻译 · Edge".to_string(),
-        });
-    }
-
-    Err(ZephError::Init("Edge 令牌鉴权失败".to_string()))
+    translate_via_mymemory(text, is_cjk)
 }
 
 fn translate_via_mymemory(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslation> {
@@ -467,16 +390,6 @@ pub fn percent_encode(input: &str) -> String {
         }
     }
     out
-}
-
-pub fn parse_edge_response(body: &str) -> ZephResult<String> {
-    let val: Value = serde_json::from_str(body)
-        .map_err(|e| ZephError::Init(format!("解析 Edge 翻译响应失败: {e}")))?;
-    val.pointer("/0/translations/0/text")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZephError::Init("Edge 翻译响应缺少译文".to_string()))
 }
 
 pub fn parse_mymemory_response(body: &str) -> ZephResult<String> {
@@ -719,9 +632,6 @@ mod tests {
 
         let deepl_json = r#"{"translations":[{"text":"Hello World"}]}"#;
         assert_eq!(parse_deepl_response(deepl_json).unwrap(), "Hello World");
-
-        let edge_json = r#"[{"translations":[{"text":"并发编程","to":"zh-Hans"}]}]"#;
-        assert_eq!(parse_edge_response(edge_json).unwrap(), "并发编程");
 
         let mm_json =
             r#"{"responseData":{"translatedText":"Hello &quot;World&quot;"},"responseStatus":200}"#;
