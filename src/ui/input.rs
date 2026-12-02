@@ -48,10 +48,6 @@ impl TextInputState {
         &self.text
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.composition.is_none()
-    }
-
     pub fn has_composition(&self) -> bool {
         self.composition.is_some()
     }
@@ -154,6 +150,7 @@ impl TextInputState {
         }
     }
 
+    #[cfg(test)]
     pub fn selected_text(&self) -> Option<&str> {
         let (start, end) = self.selection_byte_range()?;
         Some(&self.text[start..end])

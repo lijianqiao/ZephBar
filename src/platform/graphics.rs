@@ -201,7 +201,7 @@ pub struct LiquidGlassRenderer {
     _d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     _graphics_device: CompositionGraphicsDevice,
-    surface: CompositionDrawingSurface,
+    _surface: CompositionDrawingSurface,
     surface_interop: ICompositionDrawingSurfaceInterop,
 
     // DirectWrite 复用字体样式（零内嵌中文字体）
@@ -348,7 +348,7 @@ impl LiquidGlassRenderer {
             _d2d_factory: d2d_factory,
             _d2d_device: d2d_device,
             _graphics_device: graphics_device,
-            surface,
+            _surface: surface,
             surface_interop,
             dwrite_factory,
             fmt_search,

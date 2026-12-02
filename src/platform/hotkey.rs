@@ -80,10 +80,6 @@ impl GlobalHotkey {
         Ok(())
     }
 
-    pub fn is_registered(&self) -> bool {
-        self.registered
-    }
-
     fn register_inner(&mut self) -> ZephResult<()> {
         // SAFETY: hwnd 为当前 UI 线程创建的有效窗口，RegisterHotKey 按 Windows 规范注册系统级热键。
         let res = unsafe { RegisterHotKey(Some(self.hwnd), self.id, self.modifiers, self.vk) };

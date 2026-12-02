@@ -120,6 +120,7 @@ impl IslandSprings {
         w || h || r || a
     }
 
+    #[cfg(test)]
     pub fn is_settled(&self) -> bool {
         self.width.is_settled()
             && self.height.is_settled()
