@@ -61,18 +61,44 @@ impl RateTable {
     }
 }
 
-/// 统一计算入口：依次尝试进制/单位/汇率换算与纯数学求值
+/// 统一计算入口：自动兼容末尾等号与全角运算符，依次尝试进制/单位/汇率换算与纯数学求值
 pub fn evaluate_query(input: &str, rem_base_px: f32, rates: &RateTable) -> Option<CalcOutput> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_calc_input(input);
+    if normalized.is_empty() {
         return None;
     }
 
-    if let Some(out) = try_evaluate_conversion(trimmed, rem_base_px, rates) {
+    if let Some(out) = try_evaluate_conversion(&normalized, rem_base_px, rates) {
         return Some(out);
     }
 
-    try_evaluate_math(trimmed)
+    try_evaluate_math(&normalized)
+}
+
+/// 规整用户输入：移除尾部 `=`/`＝` 并将中文输入法全角运算符与括号统一转为半角
+pub fn normalize_calc_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '＋' => '+',
+            '－' | '−' => '-',
+            '×' | '＊' => '*',
+            '÷' | '／' => '/',
+            '（' => '(',
+            '）' => ')',
+            '，' => ',',
+            '％' => '%',
+            '＾' => '^',
+            '＝' => '=',
+            '　' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out.trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '=')
+        .trim()
+        .to_string()
 }
 
 fn try_evaluate_conversion(input: &str, rem_base_px: f32, rates: &RateTable) -> Option<CalcOutput> {
@@ -356,6 +382,31 @@ fn tokenize_math(input: &str) -> Option<Vec<Token>> {
                 i += 1;
             }
             b'0'..=b'9' | b'.' => {
+                // 支持表达式中直接混用 0x / 0b / 0o 整数字面量（如 0xff + 1 =）
+                if b == b'0' && i + 2 < bytes.len() {
+                    let prefix = bytes[i + 1].to_ascii_lowercase();
+                    if matches!(prefix, b'x' | b'b' | b'o') {
+                        let radix = match prefix {
+                            b'x' => 16,
+                            b'b' => 2,
+                            _ => 8,
+                        };
+                        let start = i + 2;
+                        let mut end = start;
+                        while end < bytes.len()
+                            && (bytes[end] == b'_' || (bytes[end] as char).is_digit(radix))
+                        {
+                            end += 1;
+                        }
+                        if end > start {
+                            let digits = input[start..end].replace('_', "");
+                            let val = i128::from_str_radix(&digits, radix).ok()? as f64;
+                            tokens.push(Token::Num(val));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                     i += 1;
@@ -575,6 +626,39 @@ mod tests {
         // 纯数字或单词不触发计算器，避免污染文件搜索
         assert!(evaluate_query("2026", 16.0, &rates).is_none());
         assert!(evaluate_query("e", 16.0, &rates).is_none());
+        assert!(evaluate_query("=", 16.0, &rates).is_none());
+    }
+
+    #[test]
+    fn trailing_equals_fullwidth_operators_and_radix_math_should_work() {
+        let rates = RateTable::default();
+        assert_eq!(evaluate_query("1+1=", 16.0, &rates).unwrap().formatted, "2");
+        assert_eq!(
+            evaluate_query("1 + 1 =", 16.0, &rates).unwrap().formatted,
+            "2"
+        );
+        assert_eq!(
+            evaluate_query("（12＋8）×3＝", 16.0, &rates)
+                .unwrap()
+                .formatted,
+            "60"
+        );
+        assert_eq!(
+            evaluate_query("100÷4=", 16.0, &rates).unwrap().formatted,
+            "25"
+        );
+        assert_eq!(
+            evaluate_query("0xff + 1 =", 16.0, &rates)
+                .unwrap()
+                .formatted,
+            "256"
+        );
+        assert_eq!(
+            evaluate_query("100 usd to cny =", 16.0, &rates)
+                .unwrap()
+                .formatted,
+            "724.00 CNY"
+        );
     }
 
     #[test]
