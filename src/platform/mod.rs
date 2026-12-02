@@ -5,6 +5,7 @@
 //! 2. 对外导出窗口管理、液态玻璃渲染、IMM32 中文输入法、全局热键、全屏免打扰与系统托盘子模块；
 //! 3. 所有 `unsafe` 系统与 COM 调用严格收口在本目录内，每处标注安全不变量。
 
+pub mod clipboard;
 pub mod fullscreen;
 pub mod graphics;
 pub mod hotkey;

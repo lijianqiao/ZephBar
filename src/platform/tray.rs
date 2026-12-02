@@ -24,15 +24,17 @@ pub const WM_APP_TRAY: u32 = 0x8000 + 0x20;
 
 const TRAY_UID: u32 = 1;
 const CMD_TOGGLE: u32 = 1001;
-const CMD_TEST_TOAST: u32 = 1002;
-const CMD_TOGGLE_DND: u32 = 1003;
-const CMD_EXIT: u32 = 1004;
+const CMD_REBUILD_INDEX: u32 = 1002;
+const CMD_OPEN_CONFIG_DIR: u32 = 1003;
+const CMD_TOGGLE_DND: u32 = 1004;
+const CMD_EXIT: u32 = 1005;
 
 /// 托盘菜单选中动作
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleLauncher,
-    TestToast,
+    RebuildIndex,
+    OpenConfigDir,
     ToggleFullscreenDnd,
     Exit,
 }
@@ -86,7 +88,8 @@ impl TrayIcon {
             let menu = CreatePopupMenu().ok()?;
 
             let toggle_label = encode_wide("呼出闪念 (Alt + Space)");
-            let toast_label = encode_wide("测试灵动岛微胶囊");
+            let rebuild_label = encode_wide("重建全盘文件索引");
+            let open_dir_label = encode_wide("打开配置与脚本目录");
             let dnd_text = if fullscreen_active {
                 "全屏免打扰（当前全屏已暂停热键）"
             } else {
@@ -104,8 +107,14 @@ impl TrayIcon {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
-                CMD_TEST_TOAST as usize,
-                PCWSTR(toast_label.as_ptr()),
+                CMD_REBUILD_INDEX as usize,
+                PCWSTR(rebuild_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_CONFIG_DIR as usize,
+                PCWSTR(open_dir_label.as_ptr()),
             );
             let dnd_flags = MF_STRING
                 | if dnd_enabled {
@@ -149,7 +158,8 @@ impl TrayIcon {
 
             match cmd.0 as u32 {
                 CMD_TOGGLE => Some(TrayAction::ToggleLauncher),
-                CMD_TEST_TOAST => Some(TrayAction::TestToast),
+                CMD_REBUILD_INDEX => Some(TrayAction::RebuildIndex),
+                CMD_OPEN_CONFIG_DIR => Some(TrayAction::OpenConfigDir),
                 CMD_TOGGLE_DND => Some(TrayAction::ToggleFullscreenDnd),
                 CMD_EXIT => Some(TrayAction::Exit),
                 _ => None,

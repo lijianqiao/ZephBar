@@ -1,14 +1,17 @@
-//! ZephBar 主应用协调器（串联 Win32 消息循环、灵动岛状态机、液态玻璃渲染与全屏免打扰）
+//! ZephBar 主应用协调器（串联 Win32 消息循环、异步 Search Worker、真实业务引擎与全屏免打扰）
 //!
 //! 实现流程：
-//! 1. 在 UI STA 线程上创建主灵动岛交互窗口、独立跨进程穿透微胶囊窗、液态玻璃渲染器、全局热键、
-//!    系统托盘以及 `SetWinEventHook` 全屏免打扰监听；
-//! 2. 消息循环驱动全部事件：
-//!    - `WM_HOTKEY`：高精度打点热呼出，同步渲染首帧并启动 120Hz 阻尼弹簧定时器；
-//!    - `WM_TIMER`：弹簧一旦收敛立即销毁动画定时器回归 0.0% 静默 CPU；隐藏 3 秒后调用 DXGI Trim 回收闲置显存；
-//!    - `WM_KEYDOWN` / `WM_CHAR` / `WM_IME_*`：驱动纯逻辑输入框与 IMM32 中文输入法候选框精准跟随；
-//!    - `WM_APP_FULLSCREEN_CHECK`：进入全屏游戏/视频时自动注销热键（不吞键），退出后无缝恢复。
+//! 1. 启动时解析标准/便携目录与热重载配置，打开 SQLite WAL 存储并初始化三层全盘文件引擎；
+//! 2. 派发两类轻量工作线程：
+//!    - 固定 `Search Worker`（经 `crossbeam-channel` 接收带 `generation` 编号的检索，自动跳过过期请求并 `PostMessageW` 回主线程）；
+//!    - 低优先级 `Index 初始化线程`（扫描开始菜单/UWP/PATH 应用并启动本地磁盘增量索引）；
+//! 3. UI STA 主线程专职处理热键呼出、60/120Hz 阻尼弹簧动画、IMM32 中文输入法、结果执行与全屏免打扰切换。
 
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
@@ -16,14 +19,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, KillTimer, MSG, PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
     WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_TIMER,
 };
 
+use crate::core::apps::{AppEntry, launch_app, open_path, reveal_in_explorer, scan_installed_apps};
+use crate::core::calc::RateTable;
+use crate::core::files::TieredFileSearch;
+use crate::core::quick_note::append_quick_note;
+use crate::core::router::{
+    ItemAction, SearchContext, SearchItem, SearchMode, SubActionKind, run_search,
+};
 use crate::error::{ZephError, ZephResult};
+use crate::platform::clipboard::set_clipboard_text;
 use crate::platform::fullscreen::{
     FullscreenHook, WM_APP_FULLSCREEN_CHECK, is_foreground_fullscreen,
 };
@@ -36,6 +47,9 @@ use crate::platform::window::{
     QpcClock, ToastWindow, create_main_window, hide_window, position_main_on_cursor_monitor,
     show_and_focus,
 };
+use crate::storage::config::{AppConfig, ConfigStore};
+use crate::storage::db::{StorageDb, now_unix_secs};
+use crate::storage::paths::AppPaths;
 use crate::ui::layout::{compute_frame_layout, hit_test_capsule};
 use crate::ui::state::{IslandMode, IslandState, UiEffect};
 
@@ -48,6 +62,23 @@ const TIMER_IDLE_TRIM: usize = 3;
 /// 定时器 ID：顶部微胶囊 1.5 秒自动收起
 const TIMER_TOAST_HIDE: usize = 4;
 
+/// 自定义消息：Search Worker 异步检索完成
+const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
+
+struct SearchRequest {
+    generation: u64,
+    mode: SearchMode,
+    query: String,
+    frecency: HashMap<String, i32>,
+    rem_base_px: f32,
+    rates: RateTable,
+}
+
+struct SearchResponse {
+    generation: u64,
+    items: Vec<SearchItem>,
+}
+
 /// 主应用运行期上下文（严格仅在 UI STA 单线程内访问）
 struct AppContext {
     hwnd: HWND,
@@ -59,6 +90,14 @@ struct AppContext {
     last_caret: CaretPixelPos,
     pending_high_surrogate: Option<u16>,
 
+    paths: AppPaths,
+    config_store: ConfigStore,
+    db: StorageDb,
+    rates: RateTable,
+    file_search: Arc<TieredFileSearch>,
+    search_tx: Sender<SearchRequest>,
+    search_rx: Receiver<SearchResponse>,
+
     state: IslandState,
     renderer: Option<LiquidGlassRenderer>,
     hotkey: Option<GlobalHotkey>,
@@ -68,7 +107,18 @@ struct AppContext {
 }
 
 impl AppContext {
-    fn new() -> Self {
+    fn new(
+        paths: AppPaths,
+        config_store: ConfigStore,
+        db: StorageDb,
+        file_search: Arc<TieredFileSearch>,
+        search_tx: Sender<SearchRequest>,
+        search_rx: Receiver<SearchResponse>,
+    ) -> Self {
+        let mut state = IslandState::new();
+        state.dnd_enabled = config_store.get().dnd_enabled;
+        let rates = RateTable::load_or_default(&paths.rates_cache_file());
+
         Self {
             hwnd: HWND::default(),
             dpi: 96,
@@ -82,7 +132,14 @@ impl AppContext {
                 line_height: 26,
             },
             pending_high_surrogate: None,
-            state: IslandState::new(),
+            paths,
+            config_store,
+            db,
+            rates,
+            file_search,
+            search_tx,
+            search_rx,
+            state,
             renderer: None,
             hotkey: None,
             tray: None,
@@ -91,7 +148,6 @@ impl AppContext {
         }
     }
 
-    /// 响应全局热键或托盘点击，切换主搜索条显隐
     fn toggle_launcher(&mut self) {
         if self.state.is_visible() {
             self.hide_launcher();
@@ -100,11 +156,14 @@ impl AppContext {
         }
     }
 
-    /// 热呼出主搜索条，并记录微秒级首帧耗时用于验证 ≤ 16ms 红线
     fn open_launcher(&mut self) {
         let t_start = self.clock.now();
 
-        // 停止闲置清理定时器，定位到当前鼠标所在屏幕并同步 DPI
+        // 呼出瞬间顺带检查 config.toml 是否被外部编辑，若修改则零重启热重载
+        if let Some(updated) = self.config_store.reload_if_modified().cloned() {
+            self.apply_config_hot_reload(&updated);
+        }
+
         self.kill_timer(TIMER_IDLE_TRIM);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
         if target_dpi != self.dpi {
@@ -118,7 +177,6 @@ impl AppContext {
         self.caret_visible = true;
         self.pending_high_surrogate = None;
 
-        // 先绘制出灵动岛起始展开帧，再激活显示窗口（避免白屏/黑块闪烁）
         let _ = self.state.springs.step(1.0 / 60.0);
         self.render_now();
         show_and_focus(self.hwnd);
@@ -132,8 +190,9 @@ impl AppContext {
                 .map(|r| r.backdrop_active)
                 .unwrap_or(false);
             println!(
-                "[ZephBar] 热呼出首帧耗时: {elapsed_ms:.2} ms (DPI={}, Win11毛玻璃={backdrop})",
-                self.dpi
+                "[ZephBar] 热呼出首帧耗时: {elapsed_ms:.2} ms (DPI={}, Win11毛玻璃={backdrop}, 文件引擎={})",
+                self.dpi,
+                self.file_search.active_backend_name()
             );
         }
         let _ = elapsed_ms;
@@ -142,7 +201,13 @@ impl AppContext {
         self.set_timer(TIMER_CARET, 530);
     }
 
-    /// 隐藏主搜索条：取消残留中文拼音、销毁动画与光标定时器、启动 3 秒显存修剪
+    fn apply_config_hot_reload(&mut self, cfg: &AppConfig) {
+        self.state.dnd_enabled = cfg.dnd_enabled;
+        self.file_search
+            .update_excludes(cfg.index_exclude_dirs.clone());
+        self.rates = RateTable::load_or_default(&self.paths.rates_cache_file());
+    }
+
     fn hide_launcher(&mut self) {
         if !self.state.is_visible() {
             return;
@@ -156,7 +221,6 @@ impl AppContext {
         self.set_timer(TIMER_IDLE_TRIM, 3000);
     }
 
-    /// 在屏幕顶部居中弹出独立跨进程穿透微胶囊提示（1.5 秒自动收起）
     fn show_toast(&mut self, message: &str) {
         if let Some(toast) = &mut self.toast {
             let dpi = toast.reposition_and_show();
@@ -165,7 +229,6 @@ impl AppContext {
         }
     }
 
-    /// 评估前台全屏游戏/视频免打扰状态并动态暂停/恢复全局热键
     fn refresh_fullscreen_dnd(&mut self) {
         if !self.state.dnd_enabled {
             if self.state.fullscreen_suppressed {
@@ -177,7 +240,9 @@ impl AppContext {
             return;
         }
 
-        let in_fullscreen = is_foreground_fullscreen(self.hwnd, &[]);
+        let wl_owned = self.config_store.get().dnd_whitelist.clone();
+        let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
+        let in_fullscreen = is_foreground_fullscreen(self.hwnd, &wl_refs);
         if in_fullscreen == self.state.fullscreen_suppressed {
             return;
         }
@@ -190,18 +255,11 @@ impl AppContext {
             if self.state.is_visible() {
                 self.hide_launcher();
             }
-            #[cfg(debug_assertions)]
-            println!("[ZephBar] 检测到全屏游戏/视频，已自动注销热键（零吞键模式）");
-        } else {
-            if let Some(hk) = &mut self.hotkey {
-                let _ = hk.resume();
-            }
-            #[cfg(debug_assertions)]
-            println!("[ZephBar] 已退出全屏，热键 Alt + Space 自动恢复");
+        } else if let Some(hk) = &mut self.hotkey {
+            let _ = hk.resume();
         }
     }
 
-    /// 根据状态机返回的 `UiEffect` 执行渲染、隐藏或微胶囊反馈
     fn apply_effect(&mut self, effect: UiEffect) {
         match effect {
             UiEffect::None => {}
@@ -210,17 +268,146 @@ impl AppContext {
                 self.start_anim_timer();
                 self.render_now();
             }
+            UiEffect::DispatchSearch {
+                generation,
+                mode,
+                query,
+            } => {
+                self.caret_visible = true;
+                self.start_anim_timer();
+                self.render_now();
+
+                let frecency = self.db.load_frecency_scores(&query, now_unix_secs());
+                let _ = self.search_tx.send(SearchRequest {
+                    generation,
+                    mode,
+                    query,
+                    frecency,
+                    rem_base_px: self.config_store.get().rem_base_px,
+                    rates: self.rates.clone(),
+                });
+            }
             UiEffect::HideWindow => {
                 self.hide_launcher();
             }
-            UiEffect::ShowToastAndHide(msg) => {
+            UiEffect::ExecuteItem {
+                query_prefix,
+                item_id,
+                action,
+            } => {
                 self.hide_launcher();
-                self.show_toast(&msg);
+                self.execute_primary_action(&query_prefix, &item_id, action);
+            }
+            UiEffect::ExecuteSubAction {
+                query_prefix,
+                item_id,
+                primary_action,
+                sub_action,
+            } => {
+                self.hide_launcher();
+                self.execute_sub_action(&query_prefix, &item_id, primary_action, sub_action);
             }
         }
     }
 
-    /// 立刻渲染当前帧，捕获 `GraphicsDeviceLost` 自动重建图形资源并同步 IMM32 光标位置
+    fn execute_primary_action(&mut self, query_prefix: &str, item_id: &str, action: ItemAction) {
+        if !query_prefix.is_empty() && !item_id.starts_with("calc:") {
+            let _ = self
+                .db
+                .record_frecency(query_prefix, item_id, now_unix_secs());
+        }
+
+        match action {
+            ItemAction::LaunchApp(target) => {
+                if let Err(err) = launch_app(&target, false) {
+                    self.show_toast(&format!("启动失败: {err}"));
+                }
+            }
+            ItemAction::OpenFile(path) => {
+                if let Err(err) = open_path(&path, false) {
+                    self.show_toast(&format!("打开失败: {err}"));
+                }
+            }
+            ItemAction::CopyText(text) => {
+                if set_clipboard_text(&text).is_ok() {
+                    self.show_toast(&format!("已复制：{text}"));
+                } else {
+                    self.show_toast("写入剪贴板失败");
+                }
+            }
+            ItemAction::AppendNote(note) => {
+                let target = self
+                    .config_store
+                    .get()
+                    .quick_note_path
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.paths.default_inbox_file());
+                match append_quick_note(&target, &note) {
+                    Ok(_) => self.show_toast("闪念已记录到 Inbox.md"),
+                    Err(err) => self.show_toast(&format!("记录失败: {err}")),
+                }
+            }
+            ItemAction::OpenSettings => {
+                let _ = open_path(self.config_store.path(), false);
+                self.show_toast("已打开 config.toml（Phase 4 接入设置界面）");
+            }
+            ItemAction::TriggerRebuildIndex => {
+                self.file_search.trigger_local_rebuild();
+                self.show_toast("已启动后台低优先级重建索引");
+            }
+            ItemAction::OpenUserDataDir => {
+                let _ = open_path(&self.paths.user_data_dir, false);
+            }
+            ItemAction::None => {}
+        }
+    }
+
+    fn execute_sub_action(
+        &mut self,
+        query_prefix: &str,
+        item_id: &str,
+        primary: ItemAction,
+        sub: SubActionKind,
+    ) {
+        if !query_prefix.is_empty() {
+            let _ = self
+                .db
+                .record_frecency(query_prefix, item_id, now_unix_secs());
+        }
+
+        match sub {
+            SubActionKind::OpenDefault => self.execute_primary_action("", item_id, primary),
+            SubActionKind::RevealInExplorer(path) => {
+                let _ = reveal_in_explorer(&path);
+            }
+            SubActionKind::CopyPath(path_str) => {
+                if set_clipboard_text(&path_str).is_ok() {
+                    self.show_toast("已复制完整路径");
+                }
+            }
+            SubActionKind::RunAsAdmin(path) => {
+                if let Err(err) = open_path(&path, true) {
+                    self.show_toast(&format!("提权运行失败: {err}"));
+                }
+            }
+        }
+    }
+
+    fn drain_search_responses(&mut self) {
+        let mut latest: Option<SearchResponse> = None;
+        while let Ok(resp) = self.search_rx.try_recv() {
+            latest = Some(resp);
+        }
+        if let Some(resp) = latest
+            && self.state.apply_search_results(resp.generation, resp.items)
+        {
+            self.start_anim_timer();
+            self.render_now();
+        }
+    }
+
     fn render_now(&mut self) {
         if !self.state.is_visible() {
             return;
@@ -232,8 +419,6 @@ impl AppContext {
         let result = match renderer.render(&self.state, self.caret_visible) {
             Ok(pos) => Ok(pos),
             Err(ZephError::GraphicsDeviceLost) => {
-                #[cfg(debug_assertions)]
-                println!("[ZephBar] 检测到 Direct2D 设备丢失，正在自动重建渲染资源...");
                 if renderer.recreate().is_ok() {
                     renderer.render(&self.state, self.caret_visible)
                 } else {
@@ -261,7 +446,6 @@ impl AppContext {
         let still_moving = self.state.springs.step(dt);
         self.render_now();
         if !still_moving {
-            // 弹簧已完全收敛，立刻停掉刷新定时器回归 0.0% CPU
             self.stop_anim_timer();
         }
     }
@@ -279,20 +463,19 @@ impl AppContext {
             self.state.springs.width.value,
             self.state.springs.height.value,
             self.state.springs.corner_radius.value,
-            self.state.filtered.len(),
+            self.state.results.len(),
             show_submenu,
+            self.state.prefix_label(),
         );
 
-        // 展开态点击胶囊外透明空白区域 → 立即失焦收起
         if !hit_test_capsule(layout.capsule, layout.corner_radius, lx, ly) {
             self.hide_launcher();
             return;
         }
 
-        // 左键点击某条候选行时选中并执行演示反馈
         if is_left {
             for (idx, row) in layout.row_rects.iter().enumerate() {
-                if row.contains(lx, ly) && idx < self.state.filtered.len() {
+                if row.contains(lx, ly) && idx < self.state.results.len() {
                     self.state.selected_index = idx;
                     let effect = self.state.on_key_enter();
                     self.apply_effect(effect);
@@ -326,13 +509,7 @@ impl AppContext {
             x if x == VK_DOWN.0 => self.state.on_key_down(),
             x if x == VK_TAB.0 => self.state.on_key_tab(),
             x if x == VK_RETURN.0 => self.state.on_key_enter(),
-            x if x == VK_BACK.0 => {
-                if !self.state.input.has_composition() && self.state.input.backspace() {
-                    self.state.on_query_changed()
-                } else {
-                    UiEffect::None
-                }
-            }
+            x if x == VK_BACK.0 => self.state.on_backspace(),
             x if x == VK_DELETE.0 => {
                 if !self.state.input.has_composition() && self.state.input.delete() {
                     self.state.on_query_changed()
@@ -367,7 +544,6 @@ impl AppContext {
             return;
         }
 
-        // 处理 UTF-16 代理对（支持 Emoji 等增补平面字符）
         if (0xD800..=0xDBFF).contains(&code_unit) {
             self.pending_high_surrogate = Some(code_unit);
             return;
@@ -432,9 +608,18 @@ impl AppContext {
             if let Some(action) = action {
                 match action {
                     TrayAction::ToggleLauncher => self.toggle_launcher(),
-                    TrayAction::TestToast => self.show_toast("灵动岛穿透微胶囊测试 · 不抢焦点"),
+                    TrayAction::RebuildIndex => {
+                        self.file_search.trigger_local_rebuild();
+                        self.show_toast("正在后台重建本地全盘索引");
+                    }
+                    TrayAction::OpenConfigDir => {
+                        let _ = open_path(&self.paths.user_data_dir, false);
+                    }
                     TrayAction::ToggleFullscreenDnd => {
                         self.state.dnd_enabled = !self.state.dnd_enabled;
+                        let mut cfg = self.config_store.get().clone();
+                        cfg.dnd_enabled = self.state.dnd_enabled;
+                        let _ = self.config_store.update(cfg);
                         self.refresh_fullscreen_dnd();
                         let tip = if self.state.dnd_enabled {
                             "全屏免打扰已开启"
@@ -444,7 +629,7 @@ impl AppContext {
                         self.show_toast(tip);
                     }
                     TrayAction::Exit => {
-                        // SAFETY: 退出前发出 WM_QUIT 干净结束主消息循环。
+                        // SAFETY: 发送 WM_QUIT 干净退出消息循环。
                         unsafe {
                             PostQuitMessage(0);
                         }
@@ -477,16 +662,36 @@ impl AppContext {
     }
 
     fn kill_timer(&self, id: usize) {
-        // SAFETY: hwnd 有效，停止不存在的定时器在 Win32 中也是安全无害的。
+        // SAFETY: hwnd 有效。
         unsafe {
             let _ = KillTimer(Some(self.hwnd), id);
         }
     }
 }
 
-/// 启动 ZephBar Phase 1 主事件循环
+/// 启动 ZephBar 主事件循环（含存储、异步 Search Worker 与后台索引服务）
 pub fn run() -> ZephResult<()> {
-    let mut ctx = Box::new(AppContext::new());
+    let paths = AppPaths::resolve_and_init()?;
+    let config_store = ConfigStore::load_or_create(paths.config_file())?;
+    let db = StorageDb::open(&paths.sqlite_db_file())?;
+
+    let apps_cache = Arc::new(RwLock::new(Vec::<AppEntry>::new()));
+    let file_search = Arc::new(TieredFileSearch::new(
+        paths.file_index_file(),
+        config_store.get().index_exclude_dirs.clone(),
+    ));
+
+    let (search_tx, worker_rx) = unbounded::<SearchRequest>();
+    let (worker_tx, search_rx) = unbounded::<SearchResponse>();
+
+    let mut ctx = Box::new(AppContext::new(
+        paths,
+        config_store,
+        db,
+        Arc::clone(&file_search),
+        search_tx,
+        search_rx,
+    ));
     let ctx_ptr: *mut AppContext = &raw mut *ctx;
 
     let (hwnd, dpi) = create_main_window(main_wnd_proc, ctx_ptr.cast())?;
@@ -495,12 +700,6 @@ pub fn run() -> ZephResult<()> {
 
     let is_win11 = is_windows_11_or_newer();
     let renderer = LiquidGlassRenderer::new(hwnd, dpi, is_win11)?;
-    #[cfg(debug_assertions)]
-    println!(
-        "[ZephBar] 初始化完成: Windows Build={}, Win11毛玻璃={}, DPI={dpi}",
-        crate::platform::windows_build_number(),
-        renderer.backdrop_active
-    );
     ctx.renderer = Some(renderer);
 
     let tray = TrayIcon::create(hwnd)?;
@@ -520,22 +719,69 @@ pub fn run() -> ZephResult<()> {
     ctx.toast = ToastWindow::create().ok();
     ctx._fullscreen_hook = FullscreenHook::install(hwnd);
 
-    // 首次启动先检查一次当前是否已处于全屏环境，并展示 1.5s 无焦点顶部就绪微胶囊
+    // 启动固定 Search Worker 线程（带队列积压跳过，仅处理最新搜索请求）
+    let worker_hwnd_raw = hwnd.0 as isize;
+    let worker_apps = Arc::clone(&apps_cache);
+    let worker_files = Arc::clone(&file_search);
+    thread::Builder::new()
+        .name("zeph-search-worker".to_string())
+        .spawn(move || {
+            while let Ok(mut req) = worker_rx.recv() {
+                while let Ok(newer) = worker_rx.try_recv() {
+                    req = newer;
+                }
+                let apps_snapshot = worker_apps.read().map(|g| g.clone()).unwrap_or_default();
+                let search_ctx = SearchContext {
+                    apps: &apps_snapshot,
+                    files: Some(&worker_files),
+                    frecency: &req.frecency,
+                    rem_base_px: req.rem_base_px,
+                    rates: &req.rates,
+                    limit: 10,
+                };
+                let items = run_search(req.mode, &req.query, &search_ctx);
+                let _ = worker_tx.send(SearchResponse {
+                    generation: req.generation,
+                    items,
+                });
+                let target = HWND(worker_hwnd_raw as *mut core::ffi::c_void);
+                // SAFETY: 异步唤醒 UI 主线程收取最新检索结果。
+                unsafe {
+                    let _ = PostMessageW(Some(target), WM_APP_SEARCH_DONE, WPARAM(0), LPARAM(0));
+                }
+            }
+        })
+        .map_err(|e| ZephError::Init(format!("创建搜索工作线程失败: {e}")))?;
+
+    // 启动后台索引初始化线程：先扫描应用，再启动本地文件兜底索引（若未装 Everything 则静默全盘建索）
+    let bg_apps = Arc::clone(&apps_cache);
+    let bg_files = Arc::clone(&file_search);
+    thread::Builder::new()
+        .name("zeph-index-bootstrap".to_string())
+        .spawn(move || {
+            let scanned = scan_installed_apps();
+            if let Ok(mut guard) = bg_apps.write() {
+                *guard = scanned;
+            }
+            // 启动普通权限本地盘符监听；若已有 .zidx 则秒挂载，无索引且未检测 Everything 时首次后台扫盘
+            let need_initial_scan = bg_files.local_indexed_count() == 0
+                && bg_files.active_backend_name() == "内置普通权限全盘索引";
+            bg_files.start_local_index(need_initial_scan);
+        })
+        .map_err(|e| ZephError::Init(format!("创建后台索引线程失败: {e}")))?;
+
     ctx.refresh_fullscreen_dnd();
     if !ctx.state.fullscreen_suppressed {
         ctx.show_toast("ZephBar 已就绪 · Alt + Space");
     }
 
-    // 标准 Win32 消息泵（静默期 100% 阻塞在 GetMessageW，CPU 0.0%）
     let mut msg = MSG::default();
-    // SAFETY: GetMessageW/TranslateMessage/DispatchMessageW 为标准 Win32 主消息循环。
+    // SAFETY: 标准 Win32 主消息循环；静默期 100% 阻塞在 GetMessageW，CPU 0.0%。
     unsafe {
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-
-        // 先销毁窗口并清空 GWLP_USERDATA，再释放 Box<AppContext>，防止退出期回调访问悬垂指针
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
     }
@@ -550,7 +796,7 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        // SAFETY: WM_NCCREATE 的 lparam 指向 CREATESTRUCTW，其中 lpCreateParams 为 run() 传入的 Box<AppContext> 指针。
+        // SAFETY: WM_NCCREATE 时提取 CREATESTRUCTW 中的 AppContext 指针绑定窗口生命周期。
         unsafe {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
@@ -558,7 +804,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
     }
 
-    // SAFETY: GWLP_USERDATA 仅由主线程在 run() 期间持有，退出销毁窗口前已清零。
+    // SAFETY: GWLP_USERDATA 仅在 run() 存活期间有效。
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppContext;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -568,6 +814,10 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE => {
             ctx.toggle_launcher();
+            LRESULT(0)
+        }
+        WM_APP_SEARCH_DONE => {
+            ctx.drain_search_responses();
             LRESULT(0)
         }
         WM_APP_FULLSCREEN_CHECK => {
@@ -652,7 +902,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             ctx.dpi = new_dpi.max(96);
-            // SAFETY: WM_DPICHANGED 的 lparam 指向系统推荐的新物理窗口矩形。
+            // SAFETY: 系统提供的建议窗口位置矩形。
             unsafe {
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -682,7 +932,7 @@ unsafe extern "system" fn main_wnd_proc(
 }
 
 fn is_key_down(vk: i32) -> bool {
-    // SAFETY: GetKeyState 读取当前线程消息队列中的按键状态位。
+    // SAFETY: GetKeyState 读取当前消息队列按键状态位。
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 

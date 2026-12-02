@@ -416,8 +416,9 @@ impl LiquidGlassRenderer {
             state.springs.width.value,
             state.springs.height.value,
             state.springs.corner_radius.value,
-            state.filtered.len(),
+            state.results.len(),
             show_submenu,
+            state.prefix_label(),
         );
 
         // 1. 同步更新底层毛玻璃圆角裁剪几何体（GPU 属性直接赋值，无窗口 resize 闪烁）
@@ -586,7 +587,7 @@ impl LiquidGlassRenderer {
         }
 
         // 左侧极简 1.6px 放大镜图标（纯矢量绘制，无位图锯齿）
-        let icon_cx = bar.left + 8.0;
+        let icon_cx = layout.capsule.left + 32.0;
         let icon_cy = bar.top + bar.height() * 0.5 - 1.0;
         let icon_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
         unsafe {
@@ -616,6 +617,27 @@ impl LiquidGlassRenderer {
                 1.7,
                 None,
             );
+        }
+
+        // 若已进入前缀胶囊模式，在放大镜右侧渲染轻量圆角胶囊
+        if let (Some(pill_rect), Some(label)) = (layout.prefix_pill_rect, state.prefix_label()) {
+            let pill_bg =
+                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))? };
+            let pill_border =
+                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.28))? };
+            let pill_text_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
+            unsafe {
+                dc.FillRoundedRectangle(&to_rounded_rect(pill_rect, 9.0), &pill_bg);
+                dc.DrawRoundedRectangle(&to_rounded_rect(pill_rect, 9.0), &pill_border, 0.8, None);
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    label,
+                    &self.fmt_action,
+                    &pill_text_brush,
+                    pill_rect,
+                )?;
+            }
         }
 
         let text_left = bar.left + 30.0;
@@ -808,7 +830,7 @@ impl LiquidGlassRenderer {
         for (idx, (row, item)) in layout
             .row_rects
             .iter()
-            .zip(state.filtered.iter())
+            .zip(state.results.iter())
             .enumerate()
         {
             if row.bottom > cap.bottom - 4.0 {
@@ -837,7 +859,7 @@ impl LiquidGlassRenderer {
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
-                    item.title,
+                    &item.title,
                     &self.fmt_title,
                     &primary_brush,
                     RectF::from_xywh(title_x, row.top + 6.0, title_w, 20.0),
@@ -845,7 +867,7 @@ impl LiquidGlassRenderer {
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
-                    item.subtitle,
+                    &item.subtitle,
                     &self.fmt_subtitle,
                     &secondary_brush,
                     RectF::from_xywh(title_x, row.top + 26.0, title_w, 18.0),
@@ -853,7 +875,7 @@ impl LiquidGlassRenderer {
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
-                    item.tag,
+                    &item.tag,
                     &self.fmt_tag,
                     &secondary_brush,
                     RectF::from_xywh(row.right - 74.0, row.top + 14.0, 60.0, 20.0),
@@ -895,9 +917,10 @@ impl LiquidGlassRenderer {
         let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
         let active_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
 
-        let count = state.sub_actions.len().max(1) as f32;
+        let actions = state.active_sub_actions();
+        let count = actions.len().max(1) as f32;
         let slot_w = (sub_rect.width() / count).min(130.0);
-        for (i, action) in state.sub_actions.iter().enumerate() {
+        for (i, action) in actions.iter().enumerate() {
             let pill = RectF::from_xywh(
                 sub_rect.left + i as f32 * (slot_w + 8.0),
                 sub_rect.top + 6.0,
@@ -916,7 +939,7 @@ impl LiquidGlassRenderer {
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
-                    action.label,
+                    &action.label,
                     &self.fmt_action,
                     brush,
                     pill,

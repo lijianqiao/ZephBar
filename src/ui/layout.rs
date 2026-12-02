@@ -85,6 +85,7 @@ pub struct CapsuleTarget {
 pub struct IslandLayout {
     pub capsule: RectF,
     pub corner_radius: f32,
+    pub prefix_pill_rect: Option<RectF>,
     pub search_text_rect: RectF,
     pub divider_y: Option<f32>,
     pub row_rects: Vec<RectF>,
@@ -120,6 +121,7 @@ pub fn compute_frame_layout(
     corner_radius: f32,
     visible_rows: usize,
     show_submenu: bool,
+    prefix_label: Option<&str>,
 ) -> IslandLayout {
     let left = (WINDOW_LOGICAL_WIDTH - capsule_width) * 0.5;
     let capsule = RectF::from_xywh(left, CAPSULE_TOP_MARGIN, capsule_width, capsule_height);
@@ -127,12 +129,22 @@ pub fn compute_frame_layout(
         .min(capsule_width * 0.5)
         .min(capsule_height * 0.5);
 
-    // 搜索栏文本区域：左右保留 24px 呼吸留白，底部按单行搜索栏约束
+    // 搜索栏文本区域：左右保留 24px 呼吸留白；若存在前缀胶囊则在其右侧预留宽度
     let bar_bottom = (capsule.top + SEARCH_BAR_HEIGHT).min(capsule.bottom);
+    let mut text_left = capsule.left + 24.0;
+    let prefix_pill_rect = prefix_label.map(|label| {
+        let pill_w = (label.chars().count() as f32 * 14.0 + 22.0).max(54.0);
+        let pill_h = 28.0;
+        let pill_y = capsule.top + (SEARCH_BAR_HEIGHT - pill_h) * 0.5;
+        let pill_x = capsule.left + 52.0;
+        text_left = pill_x + pill_w - 20.0;
+        RectF::from_xywh(pill_x, pill_y, pill_w, pill_h)
+    });
+
     let search_text_rect = RectF::new(
-        capsule.left + 24.0,
+        text_left,
         capsule.top,
-        (capsule.right - 24.0).max(capsule.left + 24.0),
+        (capsule.right - 24.0).max(text_left + 16.0),
         bar_bottom,
     );
 
@@ -169,6 +181,7 @@ pub fn compute_frame_layout(
     IslandLayout {
         capsule,
         corner_radius: clamped_radius,
+        prefix_pill_rect,
         search_text_rect,
         divider_y,
         row_rects,
@@ -237,7 +250,7 @@ mod tests {
 
     #[test]
     fn frame_layout_should_center_capsule_horizontally() {
-        let layout = compute_frame_layout(640.0, 224.0, 22.0, 3, false);
+        let layout = compute_frame_layout(640.0, 224.0, 22.0, 3, false, None);
         assert_eq!(layout.capsule.left, (WINDOW_LOGICAL_WIDTH - 640.0) * 0.5);
         assert_eq!(layout.capsule.top, CAPSULE_TOP_MARGIN);
         assert_eq!(layout.row_rects.len(), 3);
