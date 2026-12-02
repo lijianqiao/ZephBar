@@ -13,3 +13,4 @@ pub mod files;
 pub mod fuzzy;
 pub mod quick_note;
 pub mod router;
+pub mod scripts;

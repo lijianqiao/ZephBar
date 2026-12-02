@@ -10,6 +10,7 @@ pub mod fullscreen;
 pub mod graphics;
 pub mod hotkey;
 pub mod ime;
+pub mod process;
 pub mod tray;
 pub mod wic;
 pub mod window;
