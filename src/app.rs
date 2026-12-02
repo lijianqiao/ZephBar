@@ -44,8 +44,11 @@ use crate::core::translate::{OfflineDictionary, refresh_exchange_rates, translat
 use crate::error::{ZephError, ZephResult};
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::clipboard::{
-    ClipboardListener, ClipboardPayload, capture_clipboard_payload, paste_text_to_previous_window,
-    set_clipboard_text,
+    ClipboardListener, ClipboardPayload, capture_clipboard_payload, get_clipboard_text,
+    paste_text_to_previous_window, set_clipboard_text,
+};
+use crate::platform::credential::{
+    delete_translate_api_key, load_translate_api_key, save_translate_api_key,
 };
 use crate::platform::fullscreen::{
     FullscreenHook, WM_APP_FULLSCREEN_CHECK, is_foreground_fullscreen,
@@ -61,12 +64,14 @@ use crate::platform::process::ProcessOutput;
 use crate::platform::tray::{TrayAction, TrayIcon, WM_APP_TRAY};
 use crate::platform::window::{
     PillIdleWindow, QpcClock, ToastWindow, WM_APP_PILL_CLICK, create_main_window, hide_window,
-    position_main_on_cursor_monitor, show_and_focus,
+    pick_folder_dialog, position_main_on_cursor_monitor, show_and_focus,
 };
+use crate::service::{ServiceStateKind, query_service_status, request_elevated_service_action};
 use crate::storage::config::{AppConfig, ConfigStore};
 use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
-use crate::storage::paths::AppPaths;
-use crate::ui::layout::{compute_frame_layout, hit_test_capsule};
+use crate::storage::paths::{AppPaths, BootstrapConfig, migrate_directory, write_bootstrap_atomic};
+use crate::ui::layout::{compute_frame_layout, compute_settings_row_rects, hit_test_capsule};
+use crate::ui::settings::{SettingsAction, SettingsSnapshot};
 use crate::ui::state::{IslandMode, IslandState, UiEffect};
 
 /// 定时器 ID：灵动岛弹簧动效（收敛后立即销毁，保证 0.0% 静默 CPU）
@@ -166,6 +171,7 @@ struct AppContext {
     last_caret: CaretPixelPos,
     pending_high_surrogate: Option<u16>,
     pending_translate_query: Option<String>,
+    suppress_blur_hide: bool,
 
     paths: AppPaths,
     config_store: ConfigStore,
@@ -215,6 +221,7 @@ impl AppContext {
             },
             pending_high_surrogate: None,
             pending_translate_query: None,
+            suppress_blur_hide: false,
             paths,
             config_store,
             db,
@@ -351,6 +358,42 @@ impl AppContext {
         self.set_timer(TIMER_IDLE_TRIM, 3000);
     }
 
+    fn build_settings_snapshot(&self) -> SettingsSnapshot {
+        let cfg = self.config_store.get();
+        SettingsSnapshot {
+            dnd_enabled: cfg.dnd_enabled,
+            island_persistent: cfg.island_persistent,
+            auto_start: cfg.auto_start,
+            auto_paste: cfg.auto_paste,
+            active_backend: self.shared.files.active_backend_name().to_string(),
+            service_state: query_service_status(),
+            user_data_dir: self.paths.user_data_dir.display().to_string(),
+            cache_data_dir: self.paths.cache_data_dir.display().to_string(),
+            is_portable: self.paths.is_portable,
+            has_api_key: load_translate_api_key().is_some(),
+            translate_provider: cfg.translate_provider.clone(),
+            translate_model: cfg.translate_model.clone(),
+        }
+    }
+
+    fn open_settings_panel(&mut self) {
+        self.kill_timer(TIMER_IDLE_TRIM);
+        let target_dpi = position_main_on_cursor_monitor(self.hwnd);
+        if target_dpi != self.dpi {
+            self.dpi = target_dpi;
+            if let Some(renderer) = &mut self.renderer {
+                let _ = renderer.update_dpi(target_dpi);
+            }
+        }
+        let snap = self.build_settings_snapshot();
+        self.state.open_settings(&snap);
+        let _ = self.state.springs.step(1.0 / 60.0);
+        self.render_now();
+        self.sync_pill_idle_visibility();
+        show_and_focus(self.hwnd);
+        self.start_anim_timer();
+    }
+
     fn show_toast(&mut self, message: &str) {
         if let Some(toast) = &mut self.toast {
             let dpi = toast.reposition_and_show();
@@ -474,7 +517,198 @@ impl AppContext {
                 }
                 self.execute_sub_action(&query_prefix, &item_id, primary_action, sub_action);
             }
+            UiEffect::ExecuteSettings(action) => {
+                self.execute_settings_action(action);
+            }
         }
+    }
+
+    fn execute_settings_action(&mut self, action: SettingsAction) {
+        let mut toast_msg: Option<String> = None;
+
+        match action {
+            SettingsAction::ToggleDnd => {
+                let mut cfg = self.config_store.get().clone();
+                cfg.dnd_enabled = !cfg.dnd_enabled;
+                self.state.dnd_enabled = cfg.dnd_enabled;
+                let _ = self.config_store.update(cfg);
+                self.refresh_fullscreen_dnd();
+                toast_msg = Some(if self.state.dnd_enabled {
+                    "全屏免打扰已开启".into()
+                } else {
+                    "全屏免打扰已关闭".into()
+                });
+            }
+            SettingsAction::ToggleIslandPersistent => {
+                let mut cfg = self.config_store.get().clone();
+                cfg.island_persistent = !cfg.island_persistent;
+                let next = cfg.island_persistent;
+                let _ = self.config_store.update(cfg);
+                self.sync_pill_idle_visibility();
+                toast_msg = Some(if next {
+                    "已开启常驻顶栏灵动岛".into()
+                } else {
+                    "已关闭常驻顶栏灵动岛".into()
+                });
+            }
+            SettingsAction::ToggleAutoStart => {
+                let mut cfg = self.config_store.get().clone();
+                let next = !cfg.auto_start;
+                match set_autostart_enabled(next) {
+                    Ok(()) => {
+                        cfg.auto_start = next;
+                        let _ = self.config_store.update(cfg);
+                        toast_msg = Some(if next {
+                            "已开启开机自动启动".into()
+                        } else {
+                            "已关闭开机自动启动".into()
+                        });
+                    }
+                    Err(err) => toast_msg = Some(format!("设置自启失败: {err}")),
+                }
+            }
+            SettingsAction::ToggleAutoPaste => {
+                let mut cfg = self.config_store.get().clone();
+                cfg.auto_paste = !cfg.auto_paste;
+                let next = cfg.auto_paste;
+                let _ = self.config_store.update(cfg);
+                toast_msg = Some(if next {
+                    "剪贴板自动粘贴已开启".into()
+                } else {
+                    "剪贴板自动粘贴已关闭".into()
+                });
+            }
+            SettingsAction::ToggleUsnService => {
+                let install = query_service_status() == ServiceStateKind::NotInstalled;
+                match request_elevated_service_action(install) {
+                    Ok(()) => {
+                        toast_msg = Some(if install {
+                            "请在 UAC 中确认安装 ZephIndexSvc".into()
+                        } else {
+                            "请在 UAC 中确认卸载 ZephIndexSvc".into()
+                        });
+                    }
+                    Err(err) => toast_msg = Some(format!("授权未完成: {err}")),
+                }
+            }
+            SettingsAction::RebuildLocalIndex => {
+                self.shared.files.trigger_local_rebuild();
+                toast_msg = Some("已启动后台低优先级重建索引".into());
+            }
+            SettingsAction::MigrateUserDir => {
+                self.run_directory_migration(true);
+                return;
+            }
+            SettingsAction::MigrateCacheDir => {
+                self.run_directory_migration(false);
+                return;
+            }
+            SettingsAction::SaveApiKeyFromClipboard => {
+                if let Some(raw) = get_clipboard_text() {
+                    let trimmed = raw.trim();
+                    if trimmed.len() >= 8 {
+                        match save_translate_api_key(trimmed) {
+                            Ok(()) => {
+                                toast_msg = Some("API Key 已加密写入 Windows 凭据管理器".into());
+                            }
+                            Err(err) => toast_msg = Some(format!("写入凭据失败: {err}")),
+                        }
+                    } else {
+                        toast_msg = Some("请先复制有效 API Key 到剪贴板再导入".into());
+                    }
+                } else {
+                    toast_msg = Some("剪贴板中无可用文本密钥".into());
+                }
+            }
+            SettingsAction::DeleteApiKey => {
+                if delete_translate_api_key().is_ok() {
+                    toast_msg = Some("已从凭据管理器移除 API Key".into());
+                }
+            }
+            SettingsAction::ClearUnpinnedClipboard => {
+                if let Ok(imgs) = self.db.clear_unpinned_clipboard() {
+                    for p in imgs {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.refresh_clipboard_snapshot();
+                    toast_msg = Some("已清空未置顶剪贴板历史".into());
+                }
+            }
+            SettingsAction::OpenConfigFile => {
+                self.hide_launcher();
+                let _ = open_path(self.config_store.path(), false);
+                return;
+            }
+            SettingsAction::OpenScriptsDir => {
+                self.hide_launcher();
+                let _ = open_path(&self.paths.scripts_dir(), false);
+                return;
+            }
+        }
+
+        let snap = self.build_settings_snapshot();
+        self.state.settings.rebuild(&snap);
+        self.render_now();
+        if let Some(msg) = toast_msg {
+            self.show_toast(&msg);
+        }
+    }
+
+    fn run_directory_migration(&mut self, is_user_dir: bool) {
+        if self.paths.is_portable {
+            self.show_toast("便携模式下不可修改数据目录");
+            return;
+        }
+        let title = if is_user_dir {
+            "选择新的 ZephBar 用户数据目录（配置与脚本）"
+        } else {
+            "选择新的 ZephBar 本地缓存与索引目录"
+        };
+
+        self.suppress_blur_hide = true;
+        let picked = pick_folder_dialog(self.hwnd, title);
+        self.suppress_blur_hide = false;
+
+        let Some(new_dir) = picked else {
+            show_and_focus(self.hwnd);
+            return;
+        };
+
+        let target = new_dir.join("ZephBar");
+        let old_dir = if is_user_dir {
+            self.paths.user_data_dir.clone()
+        } else {
+            let _ = self.db.checkpoint_truncate();
+            self.paths.cache_data_dir.clone()
+        };
+
+        match migrate_directory(&old_dir, &target) {
+            Ok(copied_files) => {
+                let mut boot = BootstrapConfig {
+                    user_data_dir: Some(self.paths.user_data_dir.clone()),
+                    cache_data_dir: Some(self.paths.cache_data_dir.clone()),
+                };
+                if is_user_dir {
+                    boot.user_data_dir = Some(target);
+                } else {
+                    boot.cache_data_dir = Some(target);
+                }
+                match write_bootstrap_atomic(&self.paths.bootstrap_file, &boot) {
+                    Ok(()) => {
+                        self.show_toast(&format!(
+                            "已迁移 {copied_files} 个文件（旧目录保留），重启生效"
+                        ));
+                    }
+                    Err(err) => self.show_toast(&format!("写引导配置失败: {err}")),
+                }
+            }
+            Err(err) => self.show_toast(&format!("迁移失败: {err}")),
+        }
+
+        let snap = self.build_settings_snapshot();
+        self.state.settings.rebuild(&snap);
+        show_and_focus(self.hwnd);
+        self.render_now();
     }
 
     fn execute_primary_action(&mut self, query_prefix: &str, item_id: &str, action: ItemAction) {
@@ -579,8 +813,7 @@ impl AppContext {
                 let _ = open_path(std::path::Path::new(&url), false);
             }
             ItemAction::OpenSettings => {
-                let _ = open_path(self.config_store.path(), false);
-                self.show_toast("已打开 config.toml");
+                self.open_settings_panel();
             }
             ItemAction::TriggerRebuildIndex => {
                 self.shared.files.trigger_local_rebuild();
@@ -849,6 +1082,20 @@ impl AppContext {
             return;
         }
 
+        if is_left && self.state.mode == IslandMode::Settings {
+            let (_, vis) = self.state.settings.visible_window();
+            let rects = compute_settings_row_rects(layout.capsule, vis.len());
+            for (idx, row) in rects.iter().enumerate() {
+                if row.contains(lx, ly) {
+                    if let Some(action) = self.state.settings.action_at_visible(idx) {
+                        self.execute_settings_action(action);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
         if is_left && self.state.mode != IslandMode::InlinePreview {
             for (idx, row) in layout.row_rects.iter().enumerate() {
                 if row.contains(lx, ly) && idx < self.state.results.len() {
@@ -984,6 +1231,7 @@ impl AppContext {
             if let Some(action) = action {
                 match action {
                     TrayAction::ToggleLauncher => self.toggle_launcher(),
+                    TrayAction::OpenSettings => self.open_settings_panel(),
                     TrayAction::RebuildIndex => {
                         self.shared.files.trigger_local_rebuild();
                         self.show_toast("正在后台重建本地全盘索引");
@@ -1361,7 +1609,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_ACTIVATE => {
             let state = (wparam.0 & 0xFFFF) as u32;
-            if state == WA_INACTIVE {
+            if state == WA_INACTIVE && !ctx.suppress_blur_hide {
                 ctx.hide_launcher();
             }
             LRESULT(0)

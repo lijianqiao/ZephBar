@@ -31,6 +31,8 @@ pub const TOAST_HEIGHT: f32 = 38.0;
 /// 可选顶部常驻极窄灵动岛（PillIdle）逻辑尺寸
 pub const PILL_IDLE_WIDTH: f32 = 148.0;
 pub const PILL_IDLE_HEIGHT: f32 = 28.0;
+/// 原生设置中心面板目标高度
+pub const SETTINGS_CAPSULE_HEIGHT: f32 = 382.0;
 /// Phase 1 最多同时展示的候选行数
 pub const MAX_VISIBLE_ROWS: usize = 5;
 /// 内嵌多行文本预览面板高度（脚本输出 / 长句翻译）
@@ -140,6 +142,38 @@ pub fn compute_preview_body_rect(capsule: RectF) -> Option<RectF> {
         capsule.right - 20.0,
         capsule.bottom - 34.0,
     ))
+}
+
+/// 计算原生设置中心面板的目标尺寸
+pub fn compute_target_settings() -> CapsuleTarget {
+    let max_capsule_height = WINDOW_LOGICAL_HEIGHT - CAPSULE_TOP_MARGIN - 16.0;
+    CapsuleTarget {
+        width: CAPSULE_EXPANDED_WIDTH,
+        height: SETTINGS_CAPSULE_HEIGHT.min(max_capsule_height),
+        corner_radius: CORNER_RADIUS_EXPANDED,
+    }
+}
+
+/// 计算设置中心当前页各列表行矩形区域
+pub fn compute_settings_row_rects(capsule: RectF, visible_count: usize) -> Vec<RectF> {
+    if capsule.height() < 120.0 {
+        return Vec::new();
+    }
+    let mut rects = Vec::with_capacity(visible_count);
+    let mut cursor_y = capsule.top + 52.0;
+    for _ in 0..visible_count {
+        if cursor_y + LIST_ROW_HEIGHT > capsule.bottom - 28.0 {
+            break;
+        }
+        rects.push(RectF::new(
+            capsule.left + 12.0,
+            cursor_y,
+            capsule.right - 12.0,
+            cursor_y + LIST_ROW_HEIGHT,
+        ));
+        cursor_y += LIST_ROW_HEIGHT;
+    }
+    rects
 }
 
 /// 根据当前弹簧插值出的宽高圆角，计算各 UI 区域矩形

@@ -23,6 +23,7 @@ use crate::error::ZephResult;
 pub const WM_APP_TRAY: u32 = 0x8000 + 0x20;
 
 const TRAY_UID: u32 = 1;
+const CMD_SETTINGS: u32 = 1000;
 const CMD_TOGGLE: u32 = 1001;
 const CMD_REBUILD_INDEX: u32 = 1002;
 const CMD_OPEN_CONFIG_DIR: u32 = 1003;
@@ -33,6 +34,7 @@ const CMD_EXIT: u32 = 1005;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleLauncher,
+    OpenSettings,
     RebuildIndex,
     OpenConfigDir,
     ToggleFullscreenDnd,
@@ -88,6 +90,7 @@ impl TrayIcon {
             let menu = CreatePopupMenu().ok()?;
 
             let toggle_label = encode_wide("呼出闪念 (Alt + Space)");
+            let settings_label = encode_wide("设置中心...");
             let rebuild_label = encode_wide("重建全盘文件索引");
             let open_dir_label = encode_wide("打开配置与脚本目录");
             let dnd_text = if fullscreen_active {
@@ -103,6 +106,12 @@ impl TrayIcon {
                 MF_STRING,
                 CMD_TOGGLE as usize,
                 PCWSTR(toggle_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_SETTINGS as usize,
+                PCWSTR(settings_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu,
@@ -158,6 +167,7 @@ impl TrayIcon {
 
             match cmd.0 as u32 {
                 CMD_TOGGLE => Some(TrayAction::ToggleLauncher),
+                CMD_SETTINGS => Some(TrayAction::OpenSettings),
                 CMD_REBUILD_INDEX => Some(TrayAction::RebuildIndex),
                 CMD_OPEN_CONFIG_DIR => Some(TrayAction::OpenConfigDir),
                 CMD_TOGGLE_DND => Some(TrayAction::ToggleFullscreenDnd),

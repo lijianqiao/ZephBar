@@ -6,7 +6,8 @@
 //! 3. 仅定义 3 条只读指令：`PING`（探活与索引量）、`QUERY`（带过滤类型与数量上限搜索）、`STATS`（索引统计），
 //!    绝不提供任何写文件、删文件或命令执行指令。
 
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Read;
 
 use crate::error::{ZephError, ZephResult};
 
@@ -258,7 +259,7 @@ impl IpcResponse {
 }
 
 /// 从同步字节流读取单个合法 `ZIPC` 帧（严格检验长度上限防止 OOM）
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> ZephResult<Vec<u8>> {
     let mut header = [0u8; HEADER_LEN];
     reader
@@ -288,14 +289,6 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> ZephResult<Vec<u
             .map_err(|e| ZephError::Init(format!("读取 IPC 载荷失败: {e}")))?;
     }
     Ok(frame)
-}
-
-#[allow(dead_code)]
-pub fn write_frame<W: Write>(writer: &mut W, frame: &[u8]) -> ZephResult<()> {
-    writer
-        .write_all(frame)
-        .and_then(|_| writer.flush())
-        .map_err(|e| ZephError::Init(format!("写入 IPC 帧失败: {e}")))
 }
 
 fn encode_frame(op_or_status: u16, payload: &[u8]) -> Vec<u8> {

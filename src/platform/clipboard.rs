@@ -145,7 +145,6 @@ pub fn paste_text_to_previous_window(
 }
 
 /// 读取当前剪贴板中的纯文本
-#[allow(dead_code)]
 pub fn get_clipboard_text() -> Option<String> {
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) }.is_err() {
         return None;

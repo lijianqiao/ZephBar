@@ -8,11 +8,14 @@
 //!    保证 100% 跨进程鼠标穿透且永不抢走用户当前输入焦点；
 //! 4. 提供基于 `QueryPerformanceCounter` 的微秒级高精度计时器，验证热呼出 ≤ 16ms 红线。
 
+use std::path::PathBuf;
+
 use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::{
@@ -22,6 +25,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::{
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, LoadCursorW, PostMessageW,
@@ -30,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::error::ZephResult;
 use crate::ui::layout::{
@@ -395,5 +401,26 @@ impl QpcClock {
 
     pub fn elapsed_ms(&self, start: i64, end: i64) -> f64 {
         ((end - start).max(0) as f64 * 1000.0) / self.freq
+    }
+}
+
+/// 弹出 Windows 原生文件夹选择器（`IFileOpenDialog + FOS_PICKFOLDERS`），供设置中心安全迁移目录使用
+pub fn pick_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
+    // SAFETY: 在 UI STA 主线程通过 COM 创建并展示系统文件夹选择框，使用 CoTaskMemFree 释放系统分配的 PWSTR。
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_PICKFOLDERS).ok()?;
+        let title_h = HSTRING::from(title);
+        let _ = dialog.SetTitle(&title_h);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path_str.map(PathBuf::from)
     }
 }

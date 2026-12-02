@@ -16,7 +16,6 @@ use crate::error::{ZephError, ZephResult};
 const TARGET_TRANSLATE_KEY: &str = "ZephBar/TranslateApiKey";
 
 /// 保存或清空在线翻译 API Key（传入空串等同删除）
-#[allow(dead_code)]
 pub fn save_translate_api_key(secret: &str) -> ZephResult<()> {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
@@ -68,7 +67,6 @@ pub fn load_translate_api_key() -> Option<String> {
 }
 
 /// 删除已保存的翻译 API Key
-#[allow(dead_code)]
 pub fn delete_translate_api_key() -> ZephResult<()> {
     let target = HSTRING::from(TARGET_TRANSLATE_KEY);
     // SAFETY: target 为合法空结尾宽字符串；不存在时忽略错误。

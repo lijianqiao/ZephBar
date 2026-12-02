@@ -46,7 +46,6 @@ static SERVICE_STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static mut SERVICE_STATUS_HANDLE_RAW: isize = 0;
 
 /// 当前系统服务安装与运行状态（供设置面板展示）
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceStateKind {
     NotInstalled,
@@ -179,7 +178,6 @@ pub fn uninstall_service() -> ZephResult<()> {
 }
 
 /// 普通权限主程序只读查询服务安装与运行状态
-#[allow(dead_code)]
 pub fn query_service_status() -> ServiceStateKind {
     // SAFETY: 只读查询本地 SCM 中 `ZephIndexSvc` 状态，不需要管理员权限。
     unsafe {
@@ -205,7 +203,6 @@ pub fn query_service_status() -> ServiceStateKind {
 }
 
 /// 普通权限 UI 通过一次 UAC 授权拉起安装或卸载服务子进程
-#[allow(dead_code)]
 pub fn request_elevated_service_action(install: bool) -> ZephResult<()> {
     let exe = std::env::current_exe()
         .map_err(|e| ZephError::Init(format!("获取当前可执行文件路径失败: {e}")))?;

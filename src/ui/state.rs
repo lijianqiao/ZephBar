@@ -1,9 +1,9 @@
 //! 灵动岛状态机与真实搜索交互流转
 //!
 //! 实现流程：
-//! 1. 管理灵动岛 `Hidden / ExpandedBar / ExpandedList / SubMenu / InlinePreview` 状态与阻尼弹簧目标同步；
+//! 1. 管理灵动岛 `Hidden / ExpandedBar / ExpandedList / SubMenu / InlinePreview / Settings` 状态与阻尼弹簧同步；
 //! 2. 识别前缀指令（`f `、`dir `、`n `、`tr `、`fy `、`cc `）切换左侧轻胶囊模式，空输入按 `Backspace` 自动退出前缀；
-//! 3. 支持 `Ctrl + Shift + V` 独立直达剪贴板流、高危脚本二次确认拦截、以及多行结果内嵌预览面板；
+//! 3. 支持 `Ctrl + Shift + V` 独立直达剪贴板流、高危脚本二次确认拦截、多行结果内嵌预览与原生设置中心导航；
 //! 4. 维护搜索请求自增版本号 `generation: u64`，丢弃慢到来的过期异步结果并驱动所有外部 `UiEffect`。
 
 use crate::core::router::{
@@ -12,8 +12,9 @@ use crate::core::router::{
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
     CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, SEARCH_BAR_HEIGHT, compute_target_capsule,
-    compute_target_preview,
+    compute_target_preview, compute_target_settings,
 };
+use crate::ui::settings::{SettingsAction, SettingsSnapshot, SettingsState};
 use crate::ui::spring::IslandSprings;
 
 /// 灵动岛主窗口交互状态
@@ -24,6 +25,7 @@ pub enum IslandMode {
     ExpandedList,
     SubMenu,
     InlinePreview,
+    Settings,
 }
 
 /// 高危脚本二次确认挂起状态
@@ -60,6 +62,8 @@ pub enum UiEffect {
         primary_action: ItemAction,
         sub_action: SubActionKind,
     },
+    /// 执行原生设置中心条目动作
+    ExecuteSettings(SettingsAction),
 }
 
 /// 灵动岛核心状态容器
@@ -78,6 +82,8 @@ pub struct IslandState {
     /// 内嵌多行文本预览标题与正文
     pub preview_title: String,
     pub preview_body: String,
+    /// 原生设置中心列表状态
+    pub settings: SettingsState,
     /// 是否启用全屏免打扰模式（默认开启）
     pub dnd_enabled: bool,
     /// 当前是否正处于全屏游戏/视频免打扰暂停状态
@@ -104,6 +110,7 @@ impl IslandState {
             pending_confirm: None,
             preview_title: String::new(),
             preview_body: String::new(),
+            settings: SettingsState::default(),
             dnd_enabled: true,
             fullscreen_suppressed: false,
         }
@@ -156,6 +163,19 @@ impl IslandState {
         }
     }
 
+    /// 展开原生设置中心面板
+    pub fn open_settings(&mut self, snap: &SettingsSnapshot) {
+        self.input.clear();
+        self.search_mode = SearchMode::Global;
+        self.results.clear();
+        self.pending_confirm = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.settings.rebuild(snap);
+        self.mode = IslandMode::Settings;
+        self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
+        self.sync_spring_targets();
+    }
+
     /// 进入内嵌多行输出预览面板（脚本输出 / 长句翻译 / 剪贴板全文）
     pub fn show_inline_preview(&mut self, title: String, body: String) {
         self.pending_confirm = None;
@@ -182,7 +202,7 @@ impl IslandState {
 
     /// 输入文本变更：自动探测前缀胶囊、推进 generation 并发起异步检索
     pub fn on_query_changed(&mut self) -> UiEffect {
-        if self.mode == IslandMode::Hidden {
+        if self.mode == IslandMode::Hidden || self.mode == IslandMode::Settings {
             return UiEffect::None;
         }
         self.pending_confirm = None;
@@ -211,7 +231,7 @@ impl IslandState {
 
     /// 空文本状态下按 Backspace 拆除左侧前缀胶囊退回全局模式
     pub fn on_backspace(&mut self) -> UiEffect {
-        if self.input.has_composition() {
+        if self.mode == IslandMode::Settings || self.input.has_composition() {
             return UiEffect::None;
         }
         self.pending_confirm = None;
@@ -228,13 +248,15 @@ impl IslandState {
 
     /// 接收 Search Worker 回传的异步搜索结果（自动丢弃过期 generation）
     pub fn apply_search_results(&mut self, generation: u64, items: Vec<SearchItem>) -> bool {
-        if generation != self.generation || self.mode == IslandMode::Hidden {
+        if generation != self.generation
+            || matches!(
+                self.mode,
+                IslandMode::Hidden | IslandMode::Settings | IslandMode::InlinePreview
+            )
+        {
             return false;
         }
         self.results = items;
-        if self.mode == IslandMode::InlinePreview {
-            return false;
-        }
         if self.results.is_empty() {
             self.selected_index = 0;
             self.mode = IslandMode::ExpandedBar;
@@ -254,6 +276,10 @@ impl IslandState {
     pub fn on_key_up(&mut self) -> UiEffect {
         self.pending_confirm = None;
         match self.mode {
+            IslandMode::Settings => {
+                self.settings.move_up();
+                UiEffect::Redraw
+            }
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = if self.selected_index == 0 {
                     self.results.len() - 1
@@ -278,6 +304,10 @@ impl IslandState {
     pub fn on_key_down(&mut self) -> UiEffect {
         self.pending_confirm = None;
         match self.mode {
+            IslandMode::Settings => {
+                self.settings.move_down();
+                UiEffect::Redraw
+            }
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = (self.selected_index + 1) % self.results.len();
                 UiEffect::Redraw
@@ -310,7 +340,6 @@ impl IslandState {
     }
 
     pub fn on_key_enter(&mut self) -> UiEffect {
-        // 若正在高危脚本二次确认中，第二次 Enter 放行执行
         if let Some(mut pending) = self.pending_confirm.take() {
             if let ItemAction::RunScript {
                 ref mut confirm, ..
@@ -337,6 +366,11 @@ impl IslandState {
 
         let query_prefix = self.input.text().trim().to_string();
         match self.mode {
+            IslandMode::Settings => self
+                .settings
+                .selected_action()
+                .map(UiEffect::ExecuteSettings)
+                .unwrap_or(UiEffect::None),
             IslandMode::InlinePreview => {
                 let text = self.preview_body.clone();
                 if text.is_empty() {
@@ -372,8 +406,8 @@ impl IslandState {
                         mode: crate::core::scripts::ScriptMode::Inline,
                         ..
                     }
-                    | ItemAction::TriggerOnlineTranslate { .. } => {
-                        // 内嵌脚本或在线翻译不主动隐藏窗口，待结果回来原地切换/刷新
+                    | ItemAction::TriggerOnlineTranslate { .. }
+                    | ItemAction::OpenSettings => {
                         return UiEffect::ExecuteItem {
                             query_prefix,
                             item_id: item.id,
@@ -434,7 +468,7 @@ impl IslandState {
         }
     }
 
-    /// Esc 分级返回：IME 预编辑 → 高危确认取消 → InlinePreview / SubMenu → ExpandedList / ExpandedBar → Hidden
+    /// Esc 分级返回：IME 预编辑 → 高危确认取消 → InlinePreview / SubMenu → ExpandedList / Settings → Hidden
     pub fn on_key_escape(&mut self) -> UiEffect {
         if self.input.has_composition() {
             self.input.cancel_composition();
@@ -459,7 +493,7 @@ impl IslandState {
                 self.sync_spring_targets();
                 UiEffect::Redraw
             }
-            IslandMode::ExpandedList | IslandMode::ExpandedBar => {
+            IslandMode::ExpandedList | IslandMode::ExpandedBar | IslandMode::Settings => {
                 self.hide();
                 UiEffect::HideWindow
             }
@@ -477,6 +511,7 @@ impl IslandState {
             IslandMode::ExpandedList => compute_target_capsule(self.results.len(), false),
             IslandMode::SubMenu => compute_target_capsule(self.results.len(), true),
             IslandMode::InlinePreview => compute_target_preview(),
+            IslandMode::Settings => compute_target_settings(),
         };
         self.springs
             .set_targets(target.width, target.height, target.corner_radius, 1.0);
@@ -529,15 +564,12 @@ mod tests {
             }
         ));
 
-        // 过期 generation 结果应被静默忽略
         let stale_gen = state.generation.wrapping_sub(1);
         assert!(!state.apply_search_results(stale_gen, vec![sample_item()]));
 
-        // 最新 generation 结果应展开列表
         assert!(state.apply_search_results(state.generation, vec![sample_item()]));
         assert_eq!(state.mode, IslandMode::ExpandedList);
 
-        // Tab 打开二级菜单，一次 Esc 退回列表，二次 Esc 隐藏
         assert_eq!(state.on_key_tab(), UiEffect::Redraw);
         assert_eq!(state.mode, IslandMode::SubMenu);
         assert_eq!(state.on_key_escape(), UiEffect::Redraw);
@@ -591,19 +623,15 @@ mod tests {
         };
         assert!(state.apply_search_results(state.generation, vec![danger_script]));
 
-        // 首次 Enter 进入二次确认，不直接执行
         assert_eq!(state.on_key_enter(), UiEffect::Redraw);
         assert!(state.pending_confirm.is_some());
 
-        // 按 Esc 取消确认
         assert_eq!(state.on_key_escape(), UiEffect::Redraw);
         assert!(state.pending_confirm.is_none());
 
-        // 再次 Enter -> Enter 确认放行执行
         assert_eq!(state.on_key_enter(), UiEffect::Redraw);
         assert!(matches!(state.on_key_enter(), UiEffect::ExecuteItem { .. }));
 
-        // 进入内嵌输出预览，按 Esc 返回列表，再进入按 Enter 复制正文
         state.show_inline_preview("脚本输出".into(), "line1\nline2".into());
         assert_eq!(state.mode, IslandMode::InlinePreview);
         assert_eq!(state.on_key_escape(), UiEffect::Redraw);

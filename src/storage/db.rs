@@ -143,7 +143,6 @@ impl StorageDb {
     }
 
     /// 迁移目录前合拢 WAL 日志，避免落盘不一致
-    #[allow(dead_code)]
     pub fn checkpoint_truncate(&self) -> ZephResult<()> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")

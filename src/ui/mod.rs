@@ -7,6 +7,7 @@
 
 pub mod input;
 pub mod layout;
+pub mod settings;
 pub mod spring;
 pub mod state;
 pub mod theme;

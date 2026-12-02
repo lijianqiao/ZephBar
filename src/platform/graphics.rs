@@ -75,6 +75,7 @@ use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
     IslandLayout, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF, TOAST_HEIGHT, TOAST_WIDTH,
     WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH, compute_frame_layout, compute_preview_body_rect,
+    compute_settings_row_rects,
 };
 use crate::ui::state::{IslandMode, IslandState};
 use crate::ui::theme::{ColorRgba, GlassTheme};
@@ -471,17 +472,22 @@ impl LiquidGlassRenderer {
             }));
 
             self.draw_capsule_chrome(&dc, &layout)?;
-            let caret = self.draw_search_bar(&dc, &layout, state, caret_visible, scale)?;
-            if state.mode == IslandMode::InlinePreview {
-                self.draw_inline_preview(&dc, &layout, state)?;
+            if state.mode == IslandMode::Settings {
+                self.draw_settings_panel(&dc, &layout, state)?;
+                None
             } else {
-                self.draw_candidate_list(&dc, &layout, state)?;
-                self.draw_submenu(&dc, &layout, state)?;
-                if let Some(pending) = &state.pending_confirm {
-                    self.draw_confirm_overlay(&dc, &layout, &pending.title)?;
+                let c = self.draw_search_bar(&dc, &layout, state, caret_visible, scale)?;
+                if state.mode == IslandMode::InlinePreview {
+                    self.draw_inline_preview(&dc, &layout, state)?;
+                } else {
+                    self.draw_candidate_list(&dc, &layout, state)?;
+                    self.draw_submenu(&dc, &layout, state)?;
+                    if let Some(pending) = &state.pending_confirm {
+                        self.draw_confirm_overlay(&dc, &layout, &pending.title)?;
+                    }
                 }
+                c
             }
-            caret
         };
 
         Ok(caret_pos)
@@ -1105,6 +1111,127 @@ impl LiquidGlassRenderer {
                 bar,
             )?;
         }
+        Ok(())
+    }
+
+    /// 绘制原生极简设置中心面板（无多余标语文案，仅展示可操作条目与状态）
+    unsafe fn draw_settings_panel(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+    ) -> ZephResult<()> {
+        let cap = layout.capsule;
+        if cap.height() < 120.0 {
+            return Ok(());
+        }
+
+        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
+        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+        let accent_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
+        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        let sel_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
+        let sel_border = unsafe { create_solid_brush(dc, self.theme.selection_border)? };
+
+        let header_rect = RectF::new(
+            cap.left + 20.0,
+            cap.top + 10.0,
+            cap.right - 20.0,
+            cap.top + 42.0,
+        );
+        unsafe {
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                "ZephBar 设置",
+                &self.fmt_title,
+                &primary_brush,
+                header_rect,
+            )?;
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                &format!(
+                    "{}/{}",
+                    state.settings.selected + 1,
+                    state.settings.rows.len()
+                ),
+                &self.fmt_tag,
+                &secondary_brush,
+                header_rect,
+            )?;
+            dc.DrawLine(
+                Vector2 {
+                    x: cap.left + 16.0,
+                    y: cap.top + 46.0,
+                },
+                Vector2 {
+                    x: cap.right - 16.0,
+                    y: cap.top + 46.0,
+                },
+                &div_brush,
+                1.0,
+                None,
+            );
+        }
+
+        let (start_idx, visible_rows) = state.settings.visible_window();
+        let rects = compute_settings_row_rects(cap, visible_rows.len());
+        for (i, (row_rect, row)) in rects.iter().zip(visible_rows.iter()).enumerate() {
+            let abs_idx = start_idx + i;
+            if abs_idx == state.settings.selected {
+                let rr = to_rounded_rect(*row_rect, 12.0);
+                unsafe {
+                    dc.FillRoundedRectangle(&rr, &sel_fill);
+                    dc.DrawRoundedRectangle(&rr, &sel_border, 0.8, None);
+                }
+            }
+            let title_w = (row_rect.width() - 160.0).max(80.0);
+            unsafe {
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    &row.title,
+                    &self.fmt_title,
+                    &primary_brush,
+                    RectF::from_xywh(row_rect.left + 12.0, row_rect.top + 6.0, title_w, 20.0),
+                )?;
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    &row.subtitle,
+                    &self.fmt_subtitle,
+                    &secondary_brush,
+                    RectF::from_xywh(row_rect.left + 12.0, row_rect.top + 26.0, title_w, 18.0),
+                )?;
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    &row.value_label,
+                    &self.fmt_tag,
+                    &accent_brush,
+                    RectF::from_xywh(row_rect.right - 140.0, row_rect.top + 14.0, 128.0, 20.0),
+                )?;
+            }
+        }
+
+        let footer = RectF::new(
+            cap.left + 20.0,
+            cap.bottom - 26.0,
+            cap.right - 20.0,
+            cap.bottom - 6.0,
+        );
+        unsafe {
+            draw_single_line(
+                &self.dwrite_factory,
+                dc,
+                "↑↓ 选择 · Enter 切换或执行 · Esc 关闭",
+                &self.fmt_subtitle,
+                &secondary_brush,
+                footer,
+            )?;
+        }
+
         Ok(())
     }
 }
