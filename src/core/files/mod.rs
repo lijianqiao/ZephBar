@@ -101,9 +101,15 @@ impl TieredFileSearch {
         self.local.backend_name()
     }
 
-    /// 按 1 → 2 → 3 优先级自动择优检索全盘文件
-    pub fn search(&self, query: &str, filter: FileFilter, limit: usize) -> Vec<FileMatch> {
-        if query.trim().is_empty() || limit == 0 {
+    /// 按 1 → 2 → 3 优先级可中断检索全盘文件（输入变化时立刻中止本地百万级扫描）
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        filter: FileFilter,
+        limit: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Vec<FileMatch> {
+        if query.trim().is_empty() || limit == 0 || is_cancelled() {
             return Vec::new();
         }
 
@@ -111,10 +117,17 @@ impl TieredFileSearch {
             && let Some(usn) = guard.as_ref()
             && usn.is_available()
         {
+            if is_cancelled() {
+                return Vec::new();
+            }
             let hits = usn.search(query, filter, limit);
             if !hits.is_empty() {
                 return hits;
             }
+        }
+
+        if is_cancelled() {
+            return Vec::new();
         }
 
         if self.everything.is_available() {
@@ -125,6 +138,7 @@ impl TieredFileSearch {
             }
         }
 
-        self.local.search(query, filter, limit)
+        self.local
+            .search_cancellable(query, filter, limit, is_cancelled)
     }
 }

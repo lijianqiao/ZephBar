@@ -142,8 +142,26 @@ pub struct SearchContext<'a> {
     pub limit: usize,
 }
 
-/// 执行一轮搜索（供 Search Worker 或单元测试调用）
+/// 阶段 1 即时搜索输出（0~1ms 完成，指示是否还需异步补充全盘文件结果）
+#[derive(Debug, Clone)]
+pub struct FastSearchResult {
+    pub items: Vec<SearchItem>,
+    pub need_file_supplement: bool,
+}
+
+/// 执行完整搜索（同步封装 Stage 1 + Stage 2，供单元测试使用）
+#[cfg(test)]
 pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec<SearchItem> {
+    let fast = run_search_fast(mode, query, ctx);
+    if fast.need_file_supplement {
+        supplement_file_results(mode, query, ctx, fast.items, &|| false).unwrap_or_default()
+    } else {
+        fast.items
+    }
+}
+
+/// 阶段 1：0~1ms 本地即时检索（计算器、内置指令、脚本、应用、剪贴板、离线词典）
+pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> FastSearchResult {
     let trimmed = query.trim();
 
     match mode {
@@ -153,56 +171,65 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
             } else {
                 format!("记录闪念：{trimmed}")
             };
-            return vec![SearchItem {
-                id: "quick_note".to_string(),
-                title: note_title,
-                subtitle: "回车带时间戳追加写入本地 Markdown 笔记".to_string(),
-                tag: "闪念".to_string(),
-                score: 2000,
-                color_rgba: None,
-                pinned: false,
-                action: if trimmed.is_empty() {
-                    ItemAction::None
-                } else {
-                    ItemAction::AppendNote(trimmed.to_string())
-                },
-                sub_actions: Vec::new(),
-            }];
+            return FastSearchResult {
+                items: vec![SearchItem {
+                    id: "quick_note".to_string(),
+                    title: note_title,
+                    subtitle: "回车带时间戳追加写入本地 Markdown 笔记".to_string(),
+                    tag: "闪念".to_string(),
+                    score: 2000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: if trimmed.is_empty() {
+                        ItemAction::None
+                    } else {
+                        ItemAction::AppendNote(trimmed.to_string())
+                    },
+                    sub_actions: Vec::new(),
+                }],
+                need_file_supplement: false,
+            };
         }
         SearchMode::Files | SearchMode::Dirs => {
-            if trimmed.is_empty() {
-                return Vec::new();
-            }
-            let filter = if mode == SearchMode::Files {
-                FileFilter::FilesOnly
-            } else {
-                FileFilter::DirsOnly
+            return FastSearchResult {
+                items: Vec::new(),
+                need_file_supplement: !trimmed.is_empty() && ctx.files.is_some(),
             };
-            return query_file_items(ctx.files, trimmed, filter, ctx.frecency, ctx.limit);
         }
         SearchMode::Translate => {
-            return query_translate_items(
-                trimmed,
-                ctx.offline_dict,
-                ctx.online_translation,
-                ctx.limit,
-            );
+            return FastSearchResult {
+                items: query_translate_items(
+                    trimmed,
+                    ctx.offline_dict,
+                    ctx.online_translation,
+                    ctx.limit,
+                ),
+                need_file_supplement: false,
+            };
         }
         SearchMode::Clipboard => {
-            return query_clipboard_items(trimmed, ctx.clipboard_items, ctx.limit);
+            return FastSearchResult {
+                items: query_clipboard_items(trimmed, ctx.clipboard_items, ctx.limit),
+                need_file_supplement: false,
+            };
         }
         SearchMode::Global => {}
     }
 
     // 全局空态：若有最近 10 秒剪贴板智能上下文建议，立即呈现顶置快捷卡片
     if trimmed.is_empty() {
-        return build_recent_context_items(ctx.recent_context, ctx.offline_dict);
+        return FastSearchResult {
+            items: build_recent_context_items(ctx.recent_context, ctx.offline_dict),
+            need_file_supplement: false,
+        };
     }
 
     let mut results: Vec<SearchItem> = Vec::new();
+    let mut has_calc_hit = false;
 
-    // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶）
+    // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶，且跳过全盘文件扫描做到 0ms 瞬出）
     if let Some(calc_out) = evaluate_query(trimmed, ctx.rem_base_px, ctx.rates) {
+        has_calc_hit = true;
         results.push(SearchItem {
             id: "calc:result".to_string(),
             title: calc_out.formatted.clone(),
@@ -265,13 +292,7 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
         }
     }
 
-    // 5. 全盘文件秒搜补充（当输入至少 2 个字符或包含扩展名点号时，避免单字母噪点过多）
-    if trimmed.chars().count() >= 2 || trimmed.contains('.') {
-        let file_hits = query_file_items(ctx.files, trimmed, FileFilter::All, ctx.frecency, 8);
-        results.extend(file_hits);
-    }
-
-    // 6. 离线词典低优先兜底：仅当输入为纯英文单词且本地应用/脚本/文件均无高分匹配时追加
+    // 5. 离线词典低优先兜底：仅当输入为纯英文单词且本地应用/脚本均无高分匹配时追加
     let has_high_local_hit = results.iter().any(|r| r.score >= 700);
     if !has_high_local_hit
         && is_ascii_english_word(trimmed)
@@ -307,7 +328,60 @@ pub fn run_search(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -> Vec
 
     results.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
     results.truncate(ctx.limit);
-    results
+
+    // 命中纯数学/换算时不触发全盘文件扫描；其他全局查询在 >= 2 字符或包含 '.' 时进入阶段 2
+    let need_file_supplement = !has_calc_hit
+        && ctx.files.is_some()
+        && (trimmed.chars().count() >= 2 || trimmed.contains('.'));
+
+    FastSearchResult {
+        items: results,
+        need_file_supplement,
+    }
+}
+
+/// 阶段 2：可随时中断的全盘文件检索补充，与阶段 1 结果合并重排
+pub fn supplement_file_results(
+    mode: SearchMode,
+    query: &str,
+    ctx: &SearchContext<'_>,
+    mut base_items: Vec<SearchItem>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<SearchItem>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || is_cancelled() {
+        return None;
+    }
+
+    let (filter, file_limit) = match mode {
+        SearchMode::Files => (FileFilter::FilesOnly, ctx.limit),
+        SearchMode::Dirs => (FileFilter::DirsOnly, ctx.limit),
+        SearchMode::Global => (FileFilter::All, 8),
+        _ => return None,
+    };
+
+    let file_hits = query_file_items_cancellable(
+        ctx.files,
+        trimmed,
+        filter,
+        ctx.frecency,
+        file_limit,
+        is_cancelled,
+    );
+    if is_cancelled() {
+        return None;
+    }
+
+    if mode == SearchMode::Global {
+        // 如果全盘文件已有命中且原本没有高分本地项，合并后按综合分统一排序截断
+        base_items.extend(file_hits);
+        base_items
+            .sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+        base_items.truncate(ctx.limit);
+        Some(base_items)
+    } else {
+        Some(file_hits)
+    }
 }
 
 fn is_ascii_english_word(s: &str) -> bool {
@@ -663,18 +737,19 @@ fn append_script_items(
     }
 }
 
-fn query_file_items(
+fn query_file_items_cancellable(
     files: Option<&Arc<TieredFileSearch>>,
     query: &str,
     filter: FileFilter,
     frecency: &HashMap<String, i32>,
     limit: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Vec<SearchItem> {
     let Some(engine) = files else {
         return Vec::new();
     };
     engine
-        .search(query, filter, limit)
+        .search_cancellable(query, filter, limit, is_cancelled)
         .into_iter()
         .enumerate()
         .map(|(rank, m)| {

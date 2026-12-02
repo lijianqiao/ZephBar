@@ -18,20 +18,21 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING,
-    ReadDirectoryChangesW, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDriveTypeW,
+    GetLogicalDrives, OPEN_EXISTING, ReadDirectoryChangesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::core::HSTRING;
 
-use crate::core::files::compact_index::{IndexBuilder, MappedFileIndex, NO_PARENT};
+use crate::core::files::compact_index::{
+    IndexBuilder, MappedFileIndex, NO_PARENT, find_bytes_ascii_ci,
+};
 use crate::core::files::{FileFilter, FileMatch, FileSearchBackend};
-use crate::core::fuzzy::fuzzy_match_score;
 
 const DRIVE_FIXED: u32 = 3;
 const DELTA_REBUILD_THRESHOLD: usize = 2000;
@@ -190,31 +191,32 @@ impl LocalWalkBackend {
             });
         }
     }
-}
-
-impl FileSearchBackend for LocalWalkBackend {
-    fn backend_name(&self) -> &'static str {
-        "内置普通权限全盘索引"
-    }
-
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn search(&self, query: &str, filter: FileFilter, limit: usize) -> Vec<FileMatch> {
+    /// 支持取消令牌的本地索引检索（新按键到达时可毫秒级中止扫描）
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        filter: FileFilter,
+        limit: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Vec<FileMatch> {
         let q = query.trim();
-        if q.is_empty() || limit == 0 {
+        if q.is_empty() || limit == 0 || is_cancelled() {
             return Vec::new();
         }
         let q_lower = q.to_lowercase();
+        let q_bytes = q_lower.as_bytes();
 
         let mut results = if let Ok(guard) = self.mapped.read()
             && let Some(idx) = guard.as_ref()
         {
-            idx.search(q, filter, limit.saturating_add(16))
+            idx.search_cancellable(q, filter, limit.saturating_add(16), is_cancelled)
         } else {
             Vec::new()
         };
+
+        if is_cancelled() {
+            return Vec::new();
+        }
 
         if let Ok(d_guard) = self.delta.read() {
             if !d_guard.removed_lower.is_empty() {
@@ -226,9 +228,7 @@ impl FileSearchBackend for LocalWalkBackend {
                     FileFilter::DirsOnly if !*is_dir => continue,
                     _ => {}
                 }
-                if name.to_lowercase().contains(&q_lower)
-                    || fuzzy_match_score(&q_lower, name).is_some_and(|s| s >= 520)
-                {
+                if find_bytes_ascii_ci(name.as_bytes(), q_bytes).is_some() {
                     results.push(FileMatch {
                         name: name.clone(),
                         full_path: full_path.clone(),
@@ -241,6 +241,20 @@ impl FileSearchBackend for LocalWalkBackend {
 
         results.truncate(limit);
         results
+    }
+}
+
+impl FileSearchBackend for LocalWalkBackend {
+    fn backend_name(&self) -> &'static str {
+        "内置普通权限全盘索引"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn search(&self, query: &str, filter: FileFilter, limit: usize) -> Vec<FileMatch> {
+        self.search_cancellable(query, filter, limit, &|| false)
     }
 }
 
@@ -402,8 +416,9 @@ fn walk_drive(drive_root: &str, excludes: &HashSet<String>) -> Vec<WalkedNode> {
             let name = String::from_utf16_lossy(&find_data.cFileName[..name_end]);
             if name != "." && name != ".." {
                 let is_dir = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                if is_dir && excludes.contains(&name.to_lowercase()) {
-                    // 跳过黑名单垃圾目录
+                let is_reparse = (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                if is_dir && (is_reparse || excludes.contains(&name.to_lowercase())) {
+                    // 跳过重解析点（软链/目录联接点）与黑名单垃圾目录，防止重复索引膨胀
                 } else {
                     let mtime_sec = filetime_to_unix_u32(
                         find_data.ftLastWriteTime.dwLowDateTime,

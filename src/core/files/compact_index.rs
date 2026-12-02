@@ -6,8 +6,8 @@
 //!    - 每条仅 16 字节的定长节点表（`parent_id`、`name_offset`、`name_len`、`flags`、`mtime_sec`）；
 //!    - 连续紧密排列的 UTF-8 文件名字符串池（零指针碎片）；
 //! 2. 运行期通过只读 `memmap2::Mmap` 映射文件，平时不计入主程序私有工作集内存；
-//! 3. 搜索时直接线性扫描定长数组与字符串池匹配（支持全量/仅文件/仅目录及拼音/子串打分），
-//!    仅对 Top-K 命中结果沿 `parent_id` 回溯拼出完整 Windows 路径。
+//! 3. 搜索时在原始字节切片上执行零堆分配 ASCII 大小写不敏感 / UTF-8 字节快筛（每 4,096 节点检测一次取消令牌），
+//!    仅对最终 Top-K 命中结果校验 UTF-8 并沿 `parent_id` 回溯拼出完整 Windows 路径。
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -16,7 +16,6 @@ use std::path::Path;
 use memmap2::Mmap;
 
 use crate::core::files::{FileFilter, FileMatch};
-use crate::core::fuzzy::fuzzy_match_score;
 use crate::error::{ZephError, ZephResult};
 
 const MAGIC: &[u8; 4] = b"ZIDX";
@@ -173,20 +172,42 @@ impl MappedFileIndex {
         self.node_count
     }
 
-    /// 按关键词快速检索匹配的文件或文件夹（仅在命中 Top-K 后回溯拼出完整路径）
+    /// 按关键词快速检索匹配的文件或文件夹（测试便捷封装）
+    #[cfg(test)]
     pub fn search(&self, query: &str, filter: FileFilter, limit: usize) -> Vec<FileMatch> {
+        self.search_cancellable(query, filter, limit, &|| false)
+    }
+
+    /// 零堆分配、可随时中断的百万级全盘文件快筛（每 4,096 个节点检测一次取消令牌）
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        filter: FileFilter,
+        limit: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Vec<FileMatch> {
         let q = query.trim();
-        if q.is_empty() || limit == 0 {
+        if q.is_empty() || limit == 0 || is_cancelled() {
             return Vec::new();
         }
         let q_lower = q.to_lowercase();
-        let is_ascii_q = q_lower.is_ascii();
+        let q_bytes = q_lower.as_bytes();
+        let q_len = q_bytes.len();
+        if q_len == 0 {
+            return Vec::new();
+        }
 
-        // 收集候选 (score, mtime, node_id)，保留 4 倍容量做路径深度修正
+        // 收集候选 (score, mtime, node_id)，保留 4 倍容量供路径深度与修改时间二次排序
         let scan_cap = limit.saturating_mul(4).max(40);
-        let mut hits: Vec<(i32, u32, usize)> = Vec::new();
+        let mut hits: Vec<(i32, u32, usize)> = Vec::with_capacity(scan_cap);
+        let mut min_score = i32::MIN;
+        let mut min_mtime = 0u32;
 
         for idx in 0..self.node_count {
+            if (idx & 0x0FFF) == 0 && is_cancelled() {
+                return Vec::new();
+            }
+
             let entry = self.read_node(idx);
             let is_dir = (entry.flags & 1) != 0;
             match filter {
@@ -195,38 +216,38 @@ impl MappedFileIndex {
                 _ => {}
             }
 
-            let Some(name) = self.read_name(entry) else {
+            // 长度短于查询串的节点直接跳过，连字符串池内存页都无需访问
+            if (entry.name_len as usize) < q_len {
+                continue;
+            }
+            let Some(name_bytes) = self.read_name_bytes(entry) else {
                 continue;
             };
-            // 快速预筛：ASCII 纯文本查询先做不区分大小写字节/子串快筛或放过模糊匹配
-            let score = if is_ascii_q {
-                if let Some(s) = fast_ascii_name_score(&q_lower, name) {
-                    s
-                } else if q_lower.len() <= 8 {
-                    match fuzzy_match_score(&q_lower, name) {
-                        Some(s) if s >= 520 => s,
-                        _ => continue,
-                    }
-                } else {
-                    continue;
-                }
-            } else {
-                match fuzzy_match_score(&q_lower, name) {
-                    Some(s) if s >= 450 => s,
-                    _ => continue,
-                }
+            let Some(pos) = find_bytes_ascii_ci(name_bytes, q_bytes) else {
+                continue;
             };
+
+            let score = score_matched_name(name_bytes, q_len, pos);
 
             if hits.len() < scan_cap {
                 hits.push((score, entry.mtime_sec, idx));
                 if hits.len() == scan_cap {
                     hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    let last = hits[scan_cap - 1];
+                    min_score = last.0;
+                    min_mtime = last.1;
                 }
-            } else if score > hits[hits.len() - 1].0 {
-                let last = hits.len() - 1;
-                hits[last] = (score, entry.mtime_sec, idx);
+            } else if score > min_score || (score == min_score && entry.mtime_sec > min_mtime) {
+                hits[scan_cap - 1] = (score, entry.mtime_sec, idx);
                 hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                let last = hits[scan_cap - 1];
+                min_score = last.0;
+                min_mtime = last.1;
             }
+        }
+
+        if is_cancelled() {
+            return Vec::new();
         }
 
         hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -259,7 +280,7 @@ impl MappedFileIndex {
         }
     }
 
-    fn read_name(&self, node: RawNode) -> Option<&str> {
+    fn read_name_bytes(&self, node: RawNode) -> Option<&[u8]> {
         let rel_start = node.name_offset as usize;
         let rel_end = rel_start.checked_add(node.name_len as usize)?;
         if rel_end > self.string_pool_len {
@@ -267,7 +288,11 @@ impl MappedFileIndex {
         }
         let abs_start = self.string_pool_offset + rel_start;
         let abs_end = self.string_pool_offset + rel_end;
-        std::str::from_utf8(&self.mmap[abs_start..abs_end]).ok()
+        Some(&self.mmap[abs_start..abs_end])
+    }
+
+    fn read_name(&self, node: RawNode) -> Option<&str> {
+        std::str::from_utf8(self.read_name_bytes(node)?).ok()
     }
 
     fn reconstruct_path(&self, mut idx: usize) -> Option<String> {
@@ -304,17 +329,71 @@ impl MappedFileIndex {
     }
 }
 
-fn fast_ascii_name_score(q_lower: &str, name: &str) -> Option<i32> {
-    let name_lower = name.to_ascii_lowercase();
-    if name_lower == q_lower {
-        return Some(900);
+/// 零堆分配、UTF-8 安全的字节子串匹配（ASCII 忽略大小写，中文等非 ASCII 字节精确匹配）
+///
+/// 要求调用方预先将 `needle_lower` 转为小写 UTF-8 字节串。因 UTF-8 多字节序列的所有字节均 >= 0x80，
+/// 永远不会与 ASCII 字母区间重叠，故单次字节扫描即可兼顾英文、中文与中英混合文件名。
+#[inline]
+pub fn find_bytes_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let n_len = needle_lower.len();
+    if n_len == 0 {
+        return Some(0);
     }
-    if name_lower.starts_with(q_lower) {
-        return Some(750 - (name.len() as i32).min(40));
+    if n_len > haystack.len() {
+        return None;
     }
-    name_lower
-        .find(q_lower)
-        .map(|pos| (560 - (pos as i32) * 4).max(380))
+
+    let first = needle_lower[0];
+    let last_start = haystack.len() - n_len;
+
+    if first.is_ascii_lowercase() {
+        let first_upper = first - 32;
+        for i in 0..=last_start {
+            let b = haystack[i];
+            if b != first && b != first_upper {
+                continue;
+            }
+            if n_len == 1 || bytes_eq_ascii_ci(&haystack[i + 1..i + n_len], &needle_lower[1..]) {
+                return Some(i);
+            }
+        }
+    } else {
+        for i in 0..=last_start {
+            if haystack[i] != first {
+                continue;
+            }
+            if n_len == 1 || bytes_eq_ascii_ci(&haystack[i + 1..i + n_len], &needle_lower[1..]) {
+                return Some(i);
+            }
+        }
+    }
+
+    None
+}
+
+#[inline]
+fn bytes_eq_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    for (&hb, &nb) in hay.iter().zip(needle_lower.iter()) {
+        if hb.to_ascii_lowercase() != nb {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn score_matched_name(name_bytes: &[u8], q_len: usize, pos: usize) -> i32 {
+    if pos == 0 {
+        if name_bytes.len() == q_len {
+            return 900;
+        }
+        return 750 - (name_bytes.len() as i32).min(40);
+    }
+    let prev = name_bytes[pos - 1];
+    if matches!(prev, b' ' | b'_' | b'-' | b'.' | b'(' | b'[') {
+        return (640 - (pos as i32) * 3).max(460);
+    }
+    (560 - (pos as i32) * 4).max(380)
 }
 
 /// 标准 IEEE 802.3 CRC32（无需额外依赖）
@@ -375,6 +454,39 @@ mod tests {
         fs::write(&idx_path, raw).unwrap();
         assert!(MappedFileIndex::open(&idx_path).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_alloc_matcher_and_cancellation_should_work() {
+        assert_eq!(find_bytes_ascii_ci(b"ZephBar.rs", b"zeph"), Some(0));
+        assert_eq!(find_bytes_ascii_ci(b"my_ZephBar.rs", b"zeph"), Some(3));
+        assert_eq!(
+            find_bytes_ascii_ci("2026年度Report.docx".as_bytes(), "年度report".as_bytes()),
+            Some(4)
+        );
+        assert_eq!(find_bytes_ascii_ci(b"hello.txt", b"world"), None);
+
+        let dir = std::env::temp_dir().join(format!("zephbar_zidx_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_path = dir.join("file_index.zidx");
+
+        let mut builder = IndexBuilder::new();
+        let root = builder.push_node(NO_PARENT, "C:", true, 1);
+        for i in 0..5000 {
+            builder.push_node(root, &format!("doc_{i}.txt"), false, i);
+        }
+        builder.write_atomic(&idx_path).unwrap();
+
+        let mapped = MappedFileIndex::open(&idx_path).unwrap();
+        let cancelled = mapped.search_cancellable("doc_", FileFilter::All, 10, &|| true);
+        assert!(cancelled.is_empty());
+
+        let normal = mapped.search_cancellable("DOC_4999", FileFilter::FilesOnly, 5, &|| false);
+        assert_eq!(normal.len(), 1);
+        assert_eq!(normal[0].name, "doc_4999.txt");
+
+        drop(mapped);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -37,7 +38,8 @@ use crate::core::clipboard_mgr::{
 use crate::core::files::TieredFileSearch;
 use crate::core::quick_note::append_quick_note;
 use crate::core::router::{
-    ItemAction, SearchContext, SearchItem, SearchMode, SubActionKind, run_search,
+    ItemAction, SearchContext, SearchItem, SearchMode, SubActionKind, run_search_fast,
+    supplement_file_results,
 };
 use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
 use crate::core::translate::{OfflineDictionary, refresh_exchange_rates, translate_online};
@@ -150,6 +152,7 @@ struct SharedSearchData {
     offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
     online_translation: RwLock<Option<(String, String)>>,
     files: Arc<TieredFileSearch>,
+    latest_search_gen: AtomicU64,
 }
 
 struct WorkerChannels {
@@ -348,6 +351,9 @@ impl AppContext {
         }
         ime::cancel_composition(self.hwnd);
         self.state.hide();
+        self.shared
+            .latest_search_gen
+            .store(self.state.generation, Ordering::Release);
         self.pending_high_surrogate = None;
         self.pending_translate_query = None;
         self.kill_timer(TIMER_TRANSLATE_DEBOUNCE);
@@ -448,6 +454,10 @@ impl AppContext {
                 mode,
                 query,
             } => {
+                // 立即刷新原子最新代数，毫秒级打断后台正在执行的旧全盘扫描
+                self.shared
+                    .latest_search_gen
+                    .store(generation, Ordering::Release);
                 self.caret_visible = true;
                 self.start_anim_timer();
                 self.render_now();
@@ -1311,6 +1321,7 @@ pub fn run() -> ZephResult<()> {
         offline_dict: RwLock::new(None),
         online_translation: RwLock::new(None),
         files: Arc::clone(&file_search),
+        latest_search_gen: AtomicU64::new(0),
     });
 
     let (search_tx, worker_rx) = unbounded::<SearchRequest>();
@@ -1403,6 +1414,13 @@ pub fn run() -> ZephResult<()> {
                     .as_ref()
                     .map(|(src, dst)| (src.as_str(), dst.as_str()));
 
+                let req_gen = req.generation;
+                let is_cancelled =
+                    || worker_shared.latest_search_gen.load(Ordering::Acquire) != req_gen;
+                if is_cancelled() {
+                    continue;
+                }
+
                 let search_ctx = SearchContext {
                     apps: &apps_snap,
                     scripts: &scripts_snap,
@@ -1416,15 +1434,44 @@ pub fn run() -> ZephResult<()> {
                     rates: &req.rates,
                     limit: 10,
                 };
-                let items = run_search(req.mode, &req.query, &search_ctx);
-                let _ = worker_tx.send(SearchResponse {
-                    generation: req.generation,
-                    items,
-                });
+
                 let target = HWND(worker_hwnd_raw as *mut core::ffi::c_void);
-                // SAFETY: 异步唤醒 UI 主线程收取最新检索结果。
-                unsafe {
-                    let _ = PostMessageW(Some(target), WM_APP_SEARCH_DONE, WPARAM(0), LPARAM(0));
+                let fast = run_search_fast(req.mode, &req.query, &search_ctx);
+
+                // 阶段 1：非空即时命中（或无需补充文件时）0~1ms 先上屏，避免等待全盘文件检索
+                if (!fast.items.is_empty() || !fast.need_file_supplement) && !is_cancelled() {
+                    let _ = worker_tx.send(SearchResponse {
+                        generation: req_gen,
+                        items: fast.items.clone(),
+                    });
+                    // SAFETY: 异步唤醒 UI 主线程收取阶段 1 检索结果。
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target), WM_APP_SEARCH_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+
+                // 阶段 2：按需执行可随时中断的全盘文件补充检索
+                if fast.need_file_supplement
+                    && !is_cancelled()
+                    && let Some(merged) = supplement_file_results(
+                        req.mode,
+                        &req.query,
+                        &search_ctx,
+                        fast.items,
+                        &is_cancelled,
+                    )
+                    && !is_cancelled()
+                {
+                    let _ = worker_tx.send(SearchResponse {
+                        generation: req_gen,
+                        items: merged,
+                    });
+                    // SAFETY: 异步唤醒 UI 主线程收取合并后的完整检索结果。
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target), WM_APP_SEARCH_DONE, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         })

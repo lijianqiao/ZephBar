@@ -27,6 +27,7 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use crate::core::files::compact_index::find_bytes_ascii_ci;
 use crate::ipc::protocol::IpcFileHit;
 
 const DRIVE_FIXED_TYPE: u32 = 3;
@@ -128,18 +129,23 @@ impl UsnIndex {
             });
     }
 
-    /// 按关键词与类型过滤查询，仅对命中候选回溯完整路径
+    /// 按关键词与类型过滤查询（零堆分配字节快筛，仅对最终 Top-K 命中回溯完整路径）
     pub fn search(&self, query: &str, filter: u8, limit: usize) -> Vec<IpcFileHit> {
         let q = query.trim().to_lowercase();
-        if q.is_empty() || limit == 0 {
+        let q_bytes = q.as_bytes();
+        let q_len = q_bytes.len();
+        if q_len == 0 || limit == 0 {
             return Vec::new();
         }
         let Ok(guard) = self.volumes.read() else {
             return Vec::new();
         };
 
-        let mut scored: Vec<(i32, IpcFileHit)> = Vec::new();
-        for vol in guard.iter() {
+        let scan_cap = limit.saturating_mul(6).max(48);
+        let mut candidates: Vec<(i32, usize, u64)> = Vec::with_capacity(scan_cap);
+        let mut min_score = i32::MIN;
+
+        for (vol_idx, vol) in guard.iter().enumerate() {
             for (&frn, node) in &vol.nodes {
                 if filter == 1 && node.is_dir {
                     continue;
@@ -147,17 +153,43 @@ impl UsnIndex {
                 if filter == 2 && !node.is_dir {
                     continue;
                 }
-                let lower = node.name.to_lowercase();
-                let score = if lower == q {
-                    1000
-                } else if lower.starts_with(&q) {
-                    850
-                } else if lower.contains(&q) {
-                    650
-                } else {
+                let name_bytes = node.name.as_bytes();
+                if name_bytes.len() < q_len {
+                    continue;
+                }
+                let Some(pos) = find_bytes_ascii_ci(name_bytes, q_bytes) else {
                     continue;
                 };
-                scored.push((
+                let score = if pos == 0 && name_bytes.len() == q_len {
+                    1000
+                } else if pos == 0 {
+                    850 - (name_bytes.len() as i32).min(40)
+                } else {
+                    (650 - (pos as i32) * 3).max(400)
+                };
+
+                if candidates.len() < scan_cap {
+                    candidates.push((score, vol_idx, frn));
+                    if candidates.len() == scan_cap {
+                        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                        min_score = candidates[scan_cap - 1].0;
+                    }
+                } else if score > min_score {
+                    candidates[scan_cap - 1] = (score, vol_idx, frn);
+                    candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    min_score = candidates[scan_cap - 1].0;
+                }
+            }
+        }
+
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut scored: Vec<(i32, IpcFileHit)> = candidates
+            .into_iter()
+            .take(limit.saturating_mul(2))
+            .filter_map(|(score, vol_idx, frn)| {
+                let vol = guard.get(vol_idx)?;
+                let node = vol.nodes.get(&frn)?;
+                Some((
                     score,
                     IpcFileHit {
                         name: node.name.clone(),
@@ -165,12 +197,9 @@ impl UsnIndex {
                         is_dir: node.is_dir,
                         mtime_sec: 0,
                     },
-                ));
-                if scored.len() >= limit * 6 {
-                    break;
-                }
-            }
-        }
+                ))
+            })
+            .collect();
 
         scored.sort_unstable_by(|a, b| {
             b.0.cmp(&a.0)
