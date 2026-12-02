@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod apps;
 pub mod calc;
+pub mod files;
 pub mod fuzzy;
 pub mod quick_note;
