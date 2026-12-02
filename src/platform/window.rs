@@ -1,0 +1,276 @@
+//! Win32 分形态窗口管理、Per-Monitor DPI V2 适配与高精度呼出计时器
+//!
+//! 实现流程：
+//! 1. 进程启动前声明 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 并创建 WinRT `DispatcherQueueController`；
+//! 2. 主交互窗口使用 `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP`，
+//!    不占任务栏、零冗余 GDI 重定向表面；呼出时自动检测鼠标所在显示器并居中贴顶放置；
+//! 3. 独立微胶囊窗（`ToastWindow`）使用 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`，
+//!    保证 100% 跨进程鼠标穿透且永不抢走用户当前输入焦点；
+//! 4. 提供基于 `QueryPerformanceCounter` 的微秒级高精度计时器，验证热呼出 ≤ 16ms 红线。
+
+use windows::System::DispatcherQueueController;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::error::ZephResult;
+use crate::ui::layout::{TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH};
+
+const MAIN_CLASS_NAME: PCWSTR = w!("ZephBar_MainWindow");
+const TOAST_CLASS_NAME: PCWSTR = w!("ZephBar_ToastPill");
+
+/// 启用每显示器高 DPI V2 感知（需在创建任何窗口前调用）
+pub fn enable_per_monitor_dpi_v2() {
+    // SAFETY: 进程级一次性只写配置，兼容 Win10 1703+ 与 Win11。
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// 为当前 UI STA 线程初始化 WinRT DispatcherQueue（Windows.UI.Composition 的硬前提）
+pub fn init_dispatcher_queue() -> ZephResult<DispatcherQueueController> {
+    let options = DispatcherQueueOptions {
+        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    };
+    // SAFETY: 在 UI 主线程创建线程绑定的调度队列控制器，由调用方持有直至退出。
+    let controller = unsafe { CreateDispatcherQueueController(options)? };
+    Ok(controller)
+}
+
+/// 创建主灵动岛交互窗口（固定透明合成容器，初始隐藏）
+pub fn create_main_window(
+    wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    user_data: *mut core::ffi::c_void,
+) -> ZephResult<(HWND, u32)> {
+    // SAFETY: 在当前进程注册唯一窗口类并创建无边框置顶 DirectComposition 宿主窗。
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: MAIN_CLASS_NAME,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let (x, y, w, h, dpi) =
+            compute_cursor_monitor_rect(WINDOW_LOGICAL_WIDTH, WINDOW_LOGICAL_HEIGHT);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            MAIN_CLASS_NAME,
+            w!("ZephBar"),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(instance.into()),
+            Some(user_data),
+        )?;
+        Ok((hwnd, dpi))
+    }
+}
+
+/// 定位主窗口到当前鼠标所在屏幕的顶部居中位置，返回目标屏幕 DPI
+pub fn position_main_on_cursor_monitor(hwnd: HWND) -> u32 {
+    let (x, y, w, h, dpi) =
+        compute_cursor_monitor_rect(WINDOW_LOGICAL_WIDTH, WINDOW_LOGICAL_HEIGHT);
+    // SAFETY: 仅在呼出瞬间一次性把隐藏窗口放到目标屏顶部居中，动画期间不再调 SetWindowPos。
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    dpi
+}
+
+/// 显示并激活主搜索窗口以获取键盘与中文输入法焦点
+pub fn show_and_focus(hwnd: HWND) {
+    // SAFETY: 窗口句柄有效，ShowWindow + SetForegroundWindow 协同激活。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 立即隐藏窗口（隐藏后不占渲染与前台焦点）
+pub fn hide_window(hwnd: HWND) {
+    // SAFETY: 窗口句柄有效。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 独立顶部状态微胶囊窗口（100% 跨进程鼠标穿透、永不抢焦点）
+pub struct ToastWindow {
+    pub hwnd: HWND,
+    pub dpi: u32,
+}
+
+impl ToastWindow {
+    pub fn create() -> ZephResult<Self> {
+        // SAFETY: 创建极轻独立的分层鼠标穿透窗口，仅处理默认消息。
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(toast_wnd_proc),
+                hInstance: instance.into(),
+                lpszClassName: TOAST_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let (x, y, w, h, dpi) =
+                compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 24.0);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW,
+                TOAST_CLASS_NAME,
+                w!("ZephBar Toast"),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            Ok(Self { hwnd, dpi })
+        }
+    }
+
+    /// 定位到当前鼠标所在屏幕顶部居中并无焦点展示
+    pub fn reposition_and_show(&mut self) -> u32 {
+        let (x, y, w, h, dpi) =
+            compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 24.0);
+        self.dpi = dpi;
+        // SAFETY: SWP_NOACTIVATE + SW_SHOWNOACTIVATE 确保弹出微胶囊时绝不抢走用户当前软件焦点。
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        dpi
+    }
+
+    pub fn hide(&self) {
+        hide_window(self.hwnd);
+    }
+}
+
+impl Drop for ToastWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: 句柄由本结构创建且仅销毁一次。
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn toast_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: 默认消息处理。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// 根据当前鼠标所在显示器，计算顶部居中窗口的物理坐标 `(x, y, w, h, dpi)`
+pub fn compute_cursor_monitor_rect(logical_w: f32, logical_h: f32) -> (i32, i32, i32, i32, u32) {
+    let mut pt = POINT::default();
+    // SAFETY: 只读获取鼠标屏幕坐标与所在显示器参数。
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y);
+        let dpi = dpi_x.max(96);
+        let scale = dpi as f32 / 96.0;
+
+        let phys_w = (logical_w * scale).ceil() as i32;
+        let phys_h = (logical_h * scale).ceil() as i32;
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+            let x = mi.rcMonitor.left + (mon_w - phys_w) / 2;
+            let y = mi.rcMonitor.top;
+            (x, y, phys_w, phys_h, dpi)
+        } else {
+            (200, 0, phys_w, phys_h, dpi)
+        }
+    }
+}
+
+/// 基于 `QueryPerformanceCounter` 的单调微秒计时器（用于精确验证 ≤ 16ms 热呼出与弹簧帧间隔）
+#[derive(Debug, Clone, Copy)]
+pub struct QpcClock {
+    freq: f64,
+}
+
+impl QpcClock {
+    pub fn new() -> Self {
+        let mut freq = 1i64;
+        // SAFETY: QueryPerformanceFrequency 在 Windows XP+ 上恒成功。
+        unsafe {
+            let _ = QueryPerformanceFrequency(&raw mut freq);
+        }
+        Self {
+            freq: freq.max(1) as f64,
+        }
+    }
+
+    pub fn now(&self) -> i64 {
+        let mut counter = 0i64;
+        // SAFETY: QueryPerformanceCounter 写入局部栈变量。
+        unsafe {
+            let _ = QueryPerformanceCounter(&raw mut counter);
+        }
+        counter
+    }
+
+    pub fn elapsed_secs(&self, start: i64, end: i64) -> f32 {
+        ((end - start).max(0) as f64 / self.freq) as f32
+    }
+
+    pub fn elapsed_ms(&self, start: i64, end: i64) -> f64 {
+        ((end - start).max(0) as f64 * 1000.0) / self.freq
+    }
+}

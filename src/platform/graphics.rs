@@ -1,0 +1,1316 @@
+//! 纯原生液态玻璃渲染引擎（DirectComposition + Direct2D + DirectWrite + DWM）
+//!
+//! 实现流程：
+//! 1. Windows 11 (Build 22000+) 下先对主 HWND 启用 `DWMWA_USE_HOSTBACKDROPBRUSH`，并通过
+//!    `ICompositorDesktopInterop` 建立 `DesktopWindowTarget` 视觉树；
+//! 2. 由于 `Compositor::CreateHostBackdropBrush()` 本身不带模糊，本模块通过 `#[implement]` 手写
+//!    `IGraphicsEffect` + `IGraphicsEffectSource` + `IGraphicsEffectD2D1Interop` COM 桥接包装
+//!    `CLSID_D2D1GaussianBlur`（`BorderMode::Hard` 防止边缘透黑），再绑定动态圆角裁剪几何体
+//!    `CompositionRoundedRectangleGeometry`，实现 60/120fps 无闪烁毛玻璃弹性形变；
+//! 3. 前景内容通过 `D3D11 + Direct2D 1.1 + ICompositorInterop::CreateGraphicsDevice` 绘制到
+//!    `CompositionDrawingSurface`（使用 RAII Guard 严格保证 `BeginDraw/EndDraw` 成对调用及 Atlas 偏移平移），
+//!    绘制柔和圆角外阴影、浅白液态玻璃渐变底、1px 高光描边、ClearType 文字、光标与 IME 预编辑下划线；
+//! 4. 独立微胶囊提示窗（`ToastPill`）使用 `ID2D1DCRenderTarget + UpdateLayeredWindow` 离屏绘制 32-bit 预乘
+//!    Alpha 位图，与 `WS_EX_TRANSPARENT` 完美配合做到 100% 跨进程鼠标穿透与零抢焦点。
+
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
+use windows::Foundation::{IPropertyValue, PropertyValue, Size};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionEffectSourceParameter, CompositionGeometricClip,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, SpriteVisual,
+};
+use windows::Win32::Foundation::{
+    COLORREF, D2DERR_RECREATE_TARGET, E_INVALIDARG, HWND, POINT, RECT, SIZE,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice, IDXGIDevice3,
+};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+};
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
+};
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+};
+use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, implement, w};
+
+use crate::error::{ZephError, ZephResult};
+use crate::ui::layout::{
+    IslandLayout, RectF, TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH,
+    compute_frame_layout,
+};
+use crate::ui::state::{IslandMode, IslandState};
+use crate::ui::theme::{ColorRgba, GlassTheme};
+
+/// DirectWrite 计算出的当前输入光标位置（窗口客户区物理像素，供 IMM32 候选框同步）
+#[derive(Debug, Clone, Copy)]
+pub struct CaretPixelPos {
+    pub x: i32,
+    pub y: i32,
+    pub line_height: i32,
+}
+
+/// 包装 Direct2D `CLSID_D2D1GaussianBlur` 的 WinRT Composition 效果桥接
+///
+/// Windows 11 原生 `CreateHostBackdropBrush()` 仅抓取背后桌面原图，必须经由
+/// `IGraphicsEffectD2D1Interop` 接入 Direct2D 高斯模糊才能形成真正的液态毛玻璃。
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlurEffect {
+    source_name: HSTRING,
+    standard_deviation: f32,
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+
+impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(HSTRING::from("ZephGaussianBlur"))
+    }
+
+    fn SetName(&self, _name: &HSTRING) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> windows::core::Result<()> {
+        // SAFETY: 由 Composition 引擎传入有效的非空输出指针；我们按 Direct2D 官方属性编号写回。
+        let name_str = unsafe { name.to_string() }.unwrap_or_default();
+        let prop_idx = match name_str.as_str() {
+            "BlurAmount" => 0,
+            "Optimization" => 1,
+            "BorderMode" => 2,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        unsafe {
+            if !index.is_null() {
+                *index = prop_idx;
+            }
+            if !mapping.is_null() {
+                *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
+        Ok(3)
+    }
+
+    fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
+        // 属性序号严格对应 windows::Win32::Graphics::Direct2D::D2D1_GAUSSIANBLUR_PROP：
+        // 0 = STANDARD_DEVIATION (f32), 1 = OPTIMIZATION (1=Balanced), 2 = BORDER_MODE (1=Hard 防止边缘发黑)
+        match index {
+            0 => PropertyValue::CreateSingle(self.standard_deviation)?.cast(),
+            1 => PropertyValue::CreateUInt32(1)?.cast(),
+            2 => PropertyValue::CreateUInt32(1)?.cast(),
+            _ => Err(E_INVALIDARG.into()),
+        }
+    }
+
+    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
+        if index == 0 {
+            CompositionEffectSourceParameter::Create(&self.source_name)?.cast()
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSourceCount(&self) -> windows::core::Result<u32> {
+        Ok(1)
+    }
+}
+
+/// RAII 守卫：确保 `ICompositionDrawingSurfaceInterop::BeginDraw` 无论成功或早退都成对调用 `EndDraw`
+struct SurfaceDrawGuard<'a> {
+    interop: &'a ICompositionDrawingSurfaceInterop,
+}
+
+impl Drop for SurfaceDrawGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: 仅在 BeginDraw 成功后构造该守卫，保证每次 BeginDraw 都有且仅有一次 EndDraw。
+        unsafe {
+            let _ = self.interop.EndDraw();
+        }
+    }
+}
+
+/// 主灵动岛液态玻璃渲染器
+pub struct LiquidGlassRenderer {
+    hwnd: HWND,
+    is_win11: bool,
+    dpi: u32,
+    theme: GlassTheme,
+
+    // WinRT Composition 视觉树
+    _compositor: Compositor,
+    _target: DesktopWindowTarget,
+    root_visual: ContainerVisual,
+    backdrop_visual: Option<SpriteVisual>,
+    backdrop_clip_geom: Option<CompositionRoundedRectangleGeometry>,
+    content_visual: SpriteVisual,
+
+    // D3D11 / Direct2D / DirectWrite 核心设备与表面
+    _d3d_device: ID3D11Device,
+    dxgi_device: IDXGIDevice,
+    _d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    _graphics_device: CompositionGraphicsDevice,
+    surface: CompositionDrawingSurface,
+    surface_interop: ICompositionDrawingSurfaceInterop,
+
+    // DirectWrite 复用字体样式（零内嵌中文字体）
+    dwrite_factory: IDWriteFactory,
+    fmt_search: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_subtitle: IDWriteTextFormat,
+    fmt_tag: IDWriteTextFormat,
+    fmt_action: IDWriteTextFormat,
+
+    /// 本次是否成功启用了 Win11 原生毛玻璃（用于诊断日志与降级底色选择）
+    pub backdrop_active: bool,
+}
+
+impl LiquidGlassRenderer {
+    /// 为指定主窗口初始化整套液态玻璃合成与 Direct2D 渲染管线
+    pub fn new(hwnd: HWND, dpi: u32, is_win11: bool) -> ZephResult<Self> {
+        let scale = dpi as f32 / 96.0;
+        let phys_w = (WINDOW_LOGICAL_WIDTH * scale).ceil();
+        let phys_h = (WINDOW_LOGICAL_HEIGHT * scale).ceil();
+
+        // 1. Win11 非打包 Win32 应用必须先启用 DWMWA_USE_HOSTBACKDROPBRUSH，否则 HostBackdropBrush 会变纯黑
+        if is_win11 {
+            let enable: i32 = 1;
+            // SAFETY: hwnd 为有效顶层窗口，传入 4 字节 BOOL 标志。
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    (&raw const enable).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+
+        // 2. 创建 WinRT Compositor 并绑定桌面 HWND
+        let compositor = Compositor::new()?;
+        let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
+        // SAFETY: hwnd 由当前 UI STA 线程创建，且 DispatcherQueue 已预先初始化。
+        let target = unsafe { desktop_interop.CreateDesktopWindowTarget(hwnd, true)? };
+
+        let root_visual = compositor.CreateContainerVisual()?;
+        root_visual.SetSize(Vector2::new(phys_w, phys_h))?;
+        target.SetRoot(&root_visual)?;
+
+        // 3. 创建 D3D11 (硬件优先，失败自动回退 WARP) + Direct2D 1.1 设备 + DirectWrite 工厂
+        let d3d_device = create_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+        // SAFETY: 单线程 STA 工厂选项，无需内部锁开销。
+        let d2d_factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        // SAFETY: dxgi_device 有效且支持 BGRA。
+        let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
+
+        let compositor_interop: ICompositorInterop = compositor.cast()?;
+        // SAFETY: 传入有效 ID2D1Device 供 Composition 创建共享 GPU 绘图表面设备。
+        let graphics_device = unsafe { compositor_interop.CreateGraphicsDevice(&d2d_device)? };
+
+        // 4. 尝试构建 Win11 HostBackdropBrush + 自定义 GaussianBlur 毛玻璃底层，失败自动降级 Win10 主题
+        let (backdrop_visual, backdrop_clip_geom, theme, backdrop_active) = if is_win11 {
+            let win11_theme = GlassTheme::win11_liquid_glass();
+            match create_backdrop_layer(
+                &compositor,
+                phys_w,
+                phys_h,
+                win11_theme.backdrop_blur_radius,
+            ) {
+                Ok((visual, geom)) => {
+                    root_visual.Children()?.InsertAtBottom(&visual)?;
+                    (Some(visual), Some(geom), win11_theme, true)
+                }
+                Err(_) => (None, None, GlassTheme::win10_fallback(), false),
+            }
+        } else {
+            (None, None, GlassTheme::win10_fallback(), false)
+        };
+
+        // 5. 构建前景 Direct2D 绘图表面（覆盖整个固定窗口，便于无裁切绘制柔和圆角外阴影）
+        let surface = graphics_device.CreateDrawingSurface(
+            Size {
+                Width: phys_w,
+                Height: phys_h,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let surface_interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let surface_brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        surface_brush.SetStretch(CompositionStretch::None)?;
+
+        let content_visual = compositor.CreateSpriteVisual()?;
+        content_visual.SetSize(Vector2::new(phys_w, phys_h))?;
+        content_visual.SetBrush(&surface_brush)?;
+        root_visual.Children()?.InsertAtTop(&content_visual)?;
+
+        // 6. 创建共享 DirectWrite 工厂并缓存常用系统字体样式
+        // SAFETY: 共享工厂由系统管理字体缓存，不内嵌大体积中文字体。
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let fmt_search = create_text_format(
+            &dwrite_factory,
+            20.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let fmt_title = create_text_format(
+            &dwrite_factory,
+            14.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let fmt_subtitle = create_text_format(
+            &dwrite_factory,
+            12.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let fmt_tag = create_text_format(
+            &dwrite_factory,
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let fmt_action = create_text_format(
+            &dwrite_factory,
+            12.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+
+        Ok(Self {
+            hwnd,
+            is_win11,
+            dpi,
+            theme,
+            _compositor: compositor,
+            _target: target,
+            root_visual,
+            backdrop_visual,
+            backdrop_clip_geom,
+            content_visual,
+            _d3d_device: d3d_device,
+            dxgi_device,
+            _d2d_factory: d2d_factory,
+            _d2d_device: d2d_device,
+            _graphics_device: graphics_device,
+            surface,
+            surface_interop,
+            dwrite_factory,
+            fmt_search,
+            fmt_title,
+            fmt_subtitle,
+            fmt_tag,
+            fmt_action,
+            backdrop_active,
+        })
+    }
+
+    /// 跨显示器切换 DPI 时原地调整合成尺寸与绘图表面，不重建整套 D3D 设备
+    pub fn update_dpi(&mut self, new_dpi: u32) -> ZephResult<()> {
+        if self.dpi == new_dpi || new_dpi == 0 {
+            return Ok(());
+        }
+        self.dpi = new_dpi;
+        let scale = new_dpi as f32 / 96.0;
+        let phys_w = (WINDOW_LOGICAL_WIDTH * scale).ceil();
+        let phys_h = (WINDOW_LOGICAL_HEIGHT * scale).ceil();
+
+        self.root_visual.SetSize(Vector2::new(phys_w, phys_h))?;
+        self.content_visual.SetSize(Vector2::new(phys_w, phys_h))?;
+        if let Some(backdrop) = &self.backdrop_visual {
+            backdrop.SetSize(Vector2::new(phys_w, phys_h))?;
+        }
+        // SAFETY: 调整 CompositionDrawingSurface 物理像素大小与窗口一致。
+        unsafe {
+            self.surface_interop.Resize(SIZE {
+                cx: phys_w as i32,
+                cy: phys_h as i32,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 隐藏 3 秒后主动修剪闲置 DXGI 显存与驱动缓存，同时保留轻量设备确保热呼出 ≤ 16ms
+    pub fn trim_idle_resources(&self) {
+        if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            // SAFETY: Trim 为 DXGI 1.3 标准空闲内存归还提示，不会销毁活跃设备上下文。
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    /// 设备丢失时重建自身
+    pub fn recreate(&mut self) -> ZephResult<()> {
+        let rebuilt = Self::new(self.hwnd, self.dpi, self.is_win11)?;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    /// 渲染当前灵动岛帧，并返回搜索框光标的精确物理像素坐标供 IMM32 候选框同步
+    pub fn render(
+        &mut self,
+        state: &IslandState,
+        caret_visible: bool,
+    ) -> ZephResult<Option<CaretPixelPos>> {
+        let scale = self.dpi as f32 / 96.0;
+        let opacity = state.springs.opacity.value.clamp(0.0, 1.0);
+        let show_submenu = state.mode == IslandMode::SubMenu;
+        let layout = compute_frame_layout(
+            state.springs.width.value,
+            state.springs.height.value,
+            state.springs.corner_radius.value,
+            state.filtered.len(),
+            show_submenu,
+        );
+
+        // 1. 同步更新底层毛玻璃圆角裁剪几何体（GPU 属性直接赋值，无窗口 resize 闪烁）
+        self.root_visual.SetOpacity(opacity)?;
+        if let Some(geom) = &self.backdrop_clip_geom {
+            geom.SetOffset(Vector2::new(
+                layout.capsule.left * scale,
+                layout.capsule.top * scale,
+            ))?;
+            geom.SetSize(Vector2::new(
+                layout.capsule.width() * scale,
+                layout.capsule.height() * scale,
+            ))?;
+            geom.SetCornerRadius(Vector2::new(
+                layout.corner_radius * scale,
+                layout.corner_radius * scale,
+            ))?;
+        }
+
+        // 2. 通过 ICompositionDrawingSurfaceInterop::BeginDraw 获取 Direct2D DeviceContext
+        let mut update_offset = POINT::default();
+        // SAFETY: BeginDraw 成功后立刻交由 SurfaceDrawGuard 托管，保证任何分支都会调用 EndDraw。
+        let dc: ID2D1DeviceContext =
+            match unsafe { self.surface_interop.BeginDraw(None, &raw mut update_offset) } {
+                Ok(dc) => dc,
+                Err(err) => return Err(map_device_error(err)),
+            };
+        let _guard = SurfaceDrawGuard {
+            interop: &self.surface_interop,
+        };
+
+        // SAFETY: BeginDraw 返回的 ID2D1DeviceContext 已处于绘图状态；需按逻辑 DPI 缩放并叠加 Atlas 偏移。
+        let caret_pos = unsafe {
+            dc.SetDpi(self.dpi as f32, self.dpi as f32);
+            // update_offset 为物理像素偏移，除以 scale 转为 DIP 坐标后再应用平移矩阵
+            let offset_dip_x = update_offset.x as f32 / scale;
+            let offset_dip_y = update_offset.y as f32 / scale;
+            dc.SetTransform(&Matrix3x2::translation(offset_dip_x, offset_dip_y));
+
+            // 清除透明画布
+            dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            self.draw_capsule_chrome(&dc, &layout)?;
+            let caret = self.draw_search_bar(&dc, &layout, state, caret_visible, scale)?;
+            self.draw_candidate_list(&dc, &layout, state)?;
+            self.draw_submenu(&dc, &layout, state)?;
+            caret
+        };
+
+        Ok(caret_pos)
+    }
+
+    /// 绘制液态玻璃外壳：柔和圆角外阴影 + 浅白渐层玻璃底 + 顶部微光 + 1px 渐变高光描边
+    unsafe fn draw_capsule_chrome(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+    ) -> ZephResult<()> {
+        let cap = layout.capsule;
+        let r = layout.corner_radius;
+
+        // 1. 三层柔和圆角扩散投影（自然贴合任意圆角，无直角黑框）
+        let shadow_layers: &[(f32, f32, f32)] =
+            &[(2.0, 4.0, 0.055), (6.0, 10.0, 0.042), (12.0, 18.0, 0.028)];
+        for &(spread, y_shift, alpha) in shadow_layers {
+            let shadow_brush = unsafe {
+                dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.06,
+                        g: 0.11,
+                        b: 0.22,
+                        a: alpha,
+                    },
+                    None,
+                )?
+            };
+            let shadow_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cap.left - spread * 0.5,
+                    top: cap.top + y_shift - spread * 0.3,
+                    right: cap.right + spread * 0.5,
+                    bottom: cap.bottom + y_shift + spread * 0.7,
+                },
+                radiusX: r + spread * 0.4,
+                radiusY: r + spread * 0.4,
+            };
+            unsafe {
+                dc.FillRoundedRectangle(&shadow_rect, &shadow_brush);
+            }
+        }
+
+        // 2. 浅白液态玻璃上下线性渐变底色
+        let fill_brush = unsafe {
+            create_vertical_gradient(
+                dc,
+                cap.top,
+                cap.bottom,
+                self.theme.surface_top,
+                self.theme.surface_bottom,
+            )?
+        };
+        let cap_rr = to_rounded_rect(cap, r);
+        unsafe {
+            dc.FillRoundedRectangle(&cap_rr, &fill_brush);
+        }
+
+        // 3. 顶部极浅环境光高光内晕（增强玻璃通透厚度感）
+        let sheen_bottom = (cap.top + 28.0).min(cap.bottom);
+        let sheen_brush = unsafe {
+            create_vertical_gradient(
+                dc,
+                cap.top,
+                sheen_bottom,
+                ColorRgba::from_rgb8(255, 255, 255, 0.40),
+                ColorRgba::from_rgb8(255, 255, 255, 0.0),
+            )?
+        };
+        let sheen_rect = RectF::new(cap.left + 1.0, cap.top + 1.0, cap.right - 1.0, sheen_bottom);
+        unsafe {
+            dc.FillRoundedRectangle(
+                &to_rounded_rect(sheen_rect, (r - 1.0).max(0.0)),
+                &sheen_brush,
+            );
+        }
+
+        // 4. 1px 玻璃高光描边（顶部近纯白、底部柔和冷灰蓝）
+        let border_brush = unsafe {
+            create_vertical_gradient(
+                dc,
+                cap.top,
+                cap.bottom,
+                self.theme.border_top,
+                self.theme.border_bottom,
+            )?
+        };
+        let border_rect = RectF::new(
+            cap.left + 0.5,
+            cap.top + 0.5,
+            cap.right - 0.5,
+            cap.bottom - 0.5,
+        );
+        unsafe {
+            dc.DrawRoundedRectangle(&to_rounded_rect(border_rect, r), &border_brush, 1.0, None);
+        }
+
+        Ok(())
+    }
+
+    /// 绘制搜索框内容（极简搜索图标、文本/占位符、选区、闪烁光标、IME 预编辑下划线）并返回光标物理坐标
+    unsafe fn draw_search_bar(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+        caret_visible: bool,
+        scale: f32,
+    ) -> ZephResult<Option<CaretPixelPos>> {
+        let bar = layout.search_text_rect;
+        if bar.width() < 40.0 || bar.height() < 24.0 {
+            return Ok(None);
+        }
+
+        // 左侧极简 1.6px 放大镜图标（纯矢量绘制，无位图锯齿）
+        let icon_cx = bar.left + 8.0;
+        let icon_cy = bar.top + bar.height() * 0.5 - 1.0;
+        let icon_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+        unsafe {
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: icon_cx,
+                        y: icon_cy,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                &icon_brush,
+                1.6,
+                None,
+            );
+            dc.DrawLine(
+                Vector2 {
+                    x: icon_cx + 5.0,
+                    y: icon_cy + 5.0,
+                },
+                Vector2 {
+                    x: icon_cx + 9.2,
+                    y: icon_cy + 9.2,
+                },
+                &icon_brush,
+                1.7,
+                None,
+            );
+        }
+
+        let text_left = bar.left + 30.0;
+        let text_width = (bar.right - text_left).max(16.0);
+        let text_height = bar.height();
+
+        let snap = state.input.display_snapshot();
+        if snap.text.is_empty() {
+            // 空态仅放克制占位，不堆砌标语
+            let placeholder_w: Vec<u16> = "闪念...".encode_utf16().collect();
+            let placeholder_brush = unsafe { create_solid_brush(dc, self.theme.text_placeholder)? };
+            let text_layout: IDWriteTextLayout = unsafe {
+                self.dwrite_factory.CreateTextLayout(
+                    &placeholder_w,
+                    &self.fmt_search,
+                    text_width,
+                    text_height,
+                )?
+            };
+            unsafe {
+                dc.DrawTextLayout(
+                    Vector2 {
+                        x: text_left,
+                        y: bar.top,
+                    },
+                    &text_layout,
+                    &placeholder_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
+            // 空态也绘制闪烁光标并回传精确坐标，确保一上来直接打中文时候选框位置精准
+            let caret_top = bar.top + (text_height - 24.0) * 0.5;
+            if caret_visible {
+                let caret_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
+                unsafe {
+                    dc.FillRoundedRectangle(
+                        &to_rounded_rect(RectF::from_xywh(text_left, caret_top, 1.8, 24.0), 0.9),
+                        &caret_brush,
+                    );
+                }
+            }
+            return Ok(Some(CaretPixelPos {
+                x: (text_left * scale).round() as i32,
+                y: (caret_top * scale).round() as i32,
+                line_height: (26.0 * scale).round() as i32,
+            }));
+        }
+
+        // 有输入文本时构建 DirectWrite TextLayout，精确支持选区、光标和 IME 预编辑下划线
+        let wide: Vec<u16> = snap.text.encode_utf16().collect();
+        let text_layout: IDWriteTextLayout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                &wide,
+                &self.fmt_search,
+                text_width,
+                text_height,
+            )?
+        };
+
+        // 1. 若有选区则绘制浅蓝半透明选区底色
+        if let Some((sel_start, sel_end)) = snap.selection_utf16
+            && sel_end > sel_start
+            && let (Some(x1), Some(x2)) = (
+                hit_test_x(&text_layout, sel_start),
+                hit_test_x(&text_layout, sel_end),
+            )
+        {
+            let sel_brush = unsafe { create_solid_brush(dc, self.theme.text_selection_bg)? };
+            let sel_rect = RectF::new(
+                text_left + x1.min(x2),
+                bar.top + (text_height - 26.0) * 0.5,
+                text_left + x1.max(x2),
+                bar.top + (text_height + 26.0) * 0.5,
+            );
+            unsafe {
+                dc.FillRoundedRectangle(&to_rounded_rect(sel_rect, 4.0), &sel_brush);
+            }
+        }
+
+        // 2. 绘制文本主体
+        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
+        unsafe {
+            dc.DrawTextLayout(
+                Vector2 {
+                    x: text_left,
+                    y: bar.top,
+                },
+                &text_layout,
+                &primary_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+
+        // 3. 若处于中文输入法预编辑中，绘制蓝色细下划线标示未上屏拼音
+        if let Some((comp_start, comp_end)) = snap.composition_utf16
+            && comp_end > comp_start
+            && let (Some(x1), Some(x2)) = (
+                hit_test_x(&text_layout, comp_start),
+                hit_test_x(&text_layout, comp_end),
+            )
+        {
+            let ime_brush = unsafe { create_solid_brush(dc, self.theme.ime_underline)? };
+            let line_y = bar.top + (text_height + 24.0) * 0.5;
+            unsafe {
+                dc.DrawLine(
+                    Vector2 {
+                        x: text_left + x1,
+                        y: line_y,
+                    },
+                    Vector2 {
+                        x: text_left + x2,
+                        y: line_y,
+                    },
+                    &ime_brush,
+                    1.6,
+                    None,
+                );
+            }
+        }
+
+        // 4. 精确计算并绘制输入光标，同时返回物理坐标给 IMM32
+        let mut caret_x_rel = 0.0f32;
+        let mut caret_y_rel = 0.0f32;
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        // SAFETY: HitTestTextPosition 写入有效局部栈变量。
+        unsafe {
+            let _ = text_layout.HitTestTextPosition(
+                snap.caret_utf16,
+                false,
+                &raw mut caret_x_rel,
+                &raw mut caret_y_rel,
+                &raw mut metrics,
+            );
+        }
+        let caret_x = (text_left + caret_x_rel).min(bar.right);
+        let caret_top = bar.top + (text_height - 24.0) * 0.5;
+        if caret_visible {
+            let caret_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
+            unsafe {
+                dc.FillRoundedRectangle(
+                    &to_rounded_rect(RectF::from_xywh(caret_x, caret_top, 1.8, 24.0), 0.9),
+                    &caret_brush,
+                );
+            }
+        }
+
+        Ok(Some(CaretPixelPos {
+            x: (caret_x * scale).round() as i32,
+            y: (caret_top * scale).round() as i32,
+            line_height: (26.0 * scale).round() as i32,
+        }))
+    }
+
+    /// 绘制候选列表（细分隔线、选中微光胶囊、标题/副标题与右侧标签）
+    unsafe fn draw_candidate_list(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+    ) -> ZephResult<()> {
+        let Some(div_y) = layout.divider_y else {
+            return Ok(());
+        };
+        let cap = layout.capsule;
+
+        // 极细分隔线
+        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        unsafe {
+            dc.DrawLine(
+                Vector2 {
+                    x: cap.left + 16.0,
+                    y: div_y,
+                },
+                Vector2 {
+                    x: cap.right - 16.0,
+                    y: div_y,
+                },
+                &div_brush,
+                1.0,
+                None,
+            );
+        }
+
+        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
+        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+        let sel_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
+        let sel_border = unsafe { create_solid_brush(dc, self.theme.selection_border)? };
+
+        for (idx, (row, item)) in layout
+            .row_rects
+            .iter()
+            .zip(state.filtered.iter())
+            .enumerate()
+        {
+            if row.bottom > cap.bottom - 4.0 {
+                break;
+            }
+
+            if idx == state.selected_index {
+                let rr = to_rounded_rect(*row, 12.0);
+                unsafe {
+                    dc.FillRoundedRectangle(&rr, &sel_fill);
+                    dc.DrawRoundedRectangle(&rr, &sel_border, 0.8, None);
+                }
+            }
+
+            // 左侧圆角小色块占位图标
+            let badge_rect = RectF::from_xywh(row.left + 12.0, row.top + 11.0, 28.0, 28.0);
+            let badge_brush =
+                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(37, 117, 252, 0.14))? };
+            unsafe {
+                dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &badge_brush);
+            }
+
+            let title_x = row.left + 52.0;
+            let title_w = (row.width() - 130.0).max(40.0);
+            unsafe {
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    item.title,
+                    &self.fmt_title,
+                    &primary_brush,
+                    RectF::from_xywh(title_x, row.top + 6.0, title_w, 20.0),
+                )?;
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    item.subtitle,
+                    &self.fmt_subtitle,
+                    &secondary_brush,
+                    RectF::from_xywh(title_x, row.top + 26.0, title_w, 18.0),
+                )?;
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    item.tag,
+                    &self.fmt_tag,
+                    &secondary_brush,
+                    RectF::from_xywh(row.right - 74.0, row.top + 14.0, 60.0, 20.0),
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 绘制 Tab 二级动作栏
+    unsafe fn draw_submenu(
+        &self,
+        dc: &ID2D1DeviceContext,
+        layout: &IslandLayout,
+        state: &IslandState,
+    ) -> ZephResult<()> {
+        let Some(sub_rect) = layout.submenu_rect else {
+            return Ok(());
+        };
+        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        unsafe {
+            dc.DrawLine(
+                Vector2 {
+                    x: sub_rect.left + 4.0,
+                    y: sub_rect.top,
+                },
+                Vector2 {
+                    x: sub_rect.right - 4.0,
+                    y: sub_rect.top,
+                },
+                &div_brush,
+                1.0,
+                None,
+            );
+        }
+
+        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
+        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+        let active_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
+
+        let count = state.sub_actions.len().max(1) as f32;
+        let slot_w = (sub_rect.width() / count).min(130.0);
+        for (i, action) in state.sub_actions.iter().enumerate() {
+            let pill = RectF::from_xywh(
+                sub_rect.left + i as f32 * (slot_w + 8.0),
+                sub_rect.top + 6.0,
+                slot_w,
+                28.0,
+            );
+            let brush = if i == state.selected_action {
+                unsafe {
+                    dc.FillRoundedRectangle(&to_rounded_rect(pill, 10.0), &active_fill);
+                }
+                &primary_brush
+            } else {
+                &secondary_brush
+            };
+            unsafe {
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    action.label,
+                    &self.fmt_action,
+                    brush,
+                    pill,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// 渲染独立跨进程穿透的顶部微胶囊提示窗（使用 `ID2D1DCRenderTarget + UpdateLayeredWindow`）
+///
+/// 采用 32-bit 预乘 Alpha 离屏位图，配合 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
+/// 实现 100% 跨进程鼠标穿透与零抢占焦点。
+pub fn render_toast_layered_window(
+    hwnd: HWND,
+    text: &str,
+    dpi: u32,
+    alpha_byte: u8,
+) -> ZephResult<()> {
+    let scale = dpi as f32 / 96.0;
+    let phys_w = ((TOAST_WIDTH + 24.0) * scale).ceil() as i32;
+    let phys_h = ((TOAST_HEIGHT + 24.0) * scale).ceil() as i32;
+    let theme = GlassTheme::win11_liquid_glass();
+
+    // SAFETY: 在 UI 线程中创建临时内存 DC 与 32-bit DIB 位图，绘制完毕后立即释放所有 GDI 句柄。
+    unsafe {
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.is_invalid() {
+            return Err(ZephError::Init("创建微胶囊内存 DC 失败".to_string()));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: phys_w,
+                biHeight: -phys_h, // Top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &raw mut bits, None, 0)?;
+        let old_obj = SelectObject(mem_dc, dib.into());
+
+        // 清零像素保证外圈完全透明（alpha = 0）
+        if !bits.is_null() {
+            core::ptr::write_bytes(bits.cast::<u8>(), 0, (phys_w * phys_h * 4) as usize);
+        }
+
+        let draw_res: ZephResult<()> = (|| {
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                ..Default::default()
+            };
+            let rt: ID2D1DCRenderTarget = d2d_factory.CreateDCRenderTarget(&rt_props)?;
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: phys_w,
+                bottom: phys_h,
+            };
+            rt.BindDC(mem_dc, &bind_rect)?;
+            rt.BeginDraw();
+
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            let pill = RectF::from_xywh(12.0, 8.0, TOAST_WIDTH, TOAST_HEIGHT);
+            let r = TOAST_HEIGHT * 0.5;
+
+            // 柔和外投影
+            let shadow_brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.11,
+                    b: 0.22,
+                    a: 0.08,
+                },
+                None,
+            )?;
+            rt.FillRoundedRectangle(
+                &to_rounded_rect(
+                    RectF::from_xywh(pill.left, pill.top + 4.0, pill.width(), pill.height()),
+                    r,
+                ),
+                &shadow_brush,
+            );
+
+            // 浅白玻璃胶囊体与 1px 高光描边
+            let fill_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_fill), None)?;
+            let border_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_border), None)?;
+            rt.FillRoundedRectangle(&to_rounded_rect(pill, r), &fill_brush);
+            rt.DrawRoundedRectangle(&to_rounded_rect(pill, r), &border_brush, 1.0, None);
+
+            // 左侧状态微光绿点
+            let dot_brush = rt.CreateSolidColorBrush(
+                &to_d2d_color(ColorRgba::from_rgb8(24, 184, 108, 0.95)),
+                None,
+            )?;
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: pill.left + 20.0,
+                        y: pill.top + pill.height() * 0.5,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &dot_brush,
+            );
+
+            // 文本提示
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let fmt = create_text_format(
+                &dwrite,
+                13.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let text_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.text_primary), None)?;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let text_rect = D2D_RECT_F {
+                left: pill.left + 34.0,
+                top: pill.top,
+                right: pill.right - 16.0,
+                bottom: pill.bottom,
+            };
+            rt.DrawText(
+                &wide,
+                &fmt,
+                &text_rect,
+                &text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            rt.EndDraw(None, None)?;
+            Ok(())
+        })();
+
+        if draw_res.is_ok() {
+            let src_pt = POINT { x: 0, y: 0 };
+            let win_size = SIZE {
+                cx: phys_w,
+                cy: phys_h,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha_byte,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&win_size),
+                Some(mem_dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+
+        draw_res
+    }
+}
+
+fn create_backdrop_layer(
+    compositor: &Compositor,
+    phys_w: f32,
+    phys_h: f32,
+    blur_radius: f32,
+) -> ZephResult<(SpriteVisual, CompositionRoundedRectangleGeometry)> {
+    let host_backdrop = compositor.CreateHostBackdropBrush()?;
+    let effect: IGraphicsEffect = GaussianBlurEffect {
+        source_name: HSTRING::from("backdrop"),
+        standard_deviation: blur_radius,
+    }
+    .into();
+
+    let factory = compositor.CreateEffectFactory(&effect)?;
+    let effect_brush = factory.CreateBrush()?;
+    effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
+
+    let visual = compositor.CreateSpriteVisual()?;
+    visual.SetSize(Vector2::new(phys_w, phys_h))?;
+    visual.SetBrush(&effect_brush)?;
+
+    let geom = compositor.CreateRoundedRectangleGeometry()?;
+    let clip: CompositionGeometricClip = compositor.CreateGeometricClipWithGeometry(&geom)?;
+    visual.SetClip(&clip)?;
+
+    Ok((visual, geom))
+}
+
+fn create_d3d11_device() -> ZephResult<ID3D11Device> {
+    let mut device: Option<ID3D11Device> = None;
+    // SAFETY: 优先尝试硬件加速 D3D11 设备，若运行于无 GPU / 远程桌面环境自动回退 WARP 软件管线。
+    let hw = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&raw mut device),
+            None,
+            None,
+        )
+    };
+    if hw.is_ok()
+        && let Some(dev) = device
+    {
+        return Ok(dev);
+    }
+
+    let mut warp_dev: Option<ID3D11Device> = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&raw mut warp_dev),
+            None,
+            None,
+        )?;
+    }
+    warp_dev.ok_or_else(|| ZephError::Init("创建 D3D11 设备失败".to_string()))
+}
+
+fn create_text_format(
+    factory: &IDWriteFactory,
+    font_size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) -> ZephResult<IDWriteTextFormat> {
+    // SAFETY: 复用系统自带 Microsoft YaHei UI，不内嵌大体积中文字体。
+    unsafe {
+        let fmt = factory.CreateTextFormat(
+            w!("Microsoft YaHei UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size,
+            w!("zh-CN"),
+        )?;
+        fmt.SetTextAlignment(align)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let ellipsis = factory.CreateEllipsisTrimmingSign(&fmt)?;
+        fmt.SetTrimming(&trimming, &ellipsis)?;
+        Ok(fmt)
+    }
+}
+
+unsafe fn draw_single_line(
+    factory: &IDWriteFactory,
+    dc: &ID2D1DeviceContext,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF,
+) -> ZephResult<()> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let layout = unsafe { factory.CreateTextLayout(&wide, fmt, rect.width(), rect.height())? };
+    unsafe {
+        dc.DrawTextLayout(
+            Vector2 {
+                x: rect.left,
+                y: rect.top,
+            },
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+    Ok(())
+}
+
+fn hit_test_x(layout: &IDWriteTextLayout, utf16_pos: u32) -> Option<f32> {
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+    // SAFETY: HitTestTextPosition 写入有效栈变量。
+    unsafe {
+        layout
+            .HitTestTextPosition(utf16_pos, false, &raw mut x, &raw mut y, &raw mut metrics)
+            .ok()?;
+    }
+    Some(x)
+}
+
+unsafe fn create_solid_brush(
+    dc: &ID2D1DeviceContext,
+    color: ColorRgba,
+) -> ZephResult<ID2D1SolidColorBrush> {
+    Ok(unsafe { dc.CreateSolidColorBrush(&to_d2d_color(color), None)? })
+}
+
+unsafe fn create_vertical_gradient(
+    dc: &ID2D1DeviceContext,
+    top: f32,
+    bottom: f32,
+    top_color: ColorRgba,
+    bottom_color: ColorRgba,
+) -> ZephResult<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: to_d2d_color(top_color),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: to_d2d_color(bottom_color),
+        },
+    ];
+    let collection = unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?
+    };
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { x: 0.0, y: top },
+        endPoint: Vector2 { x: 0.0, y: bottom },
+    };
+    Ok(unsafe { dc.CreateLinearGradientBrush(&props, None, &collection)? })
+}
+
+const fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+const fn to_rounded_rect(r: RectF, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn map_device_error(err: windows::core::Error) -> ZephError {
+    let code = err.code();
+    if code == D2DERR_RECREATE_TARGET
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+    {
+        ZephError::GraphicsDeviceLost
+    } else {
+        ZephError::Windows(err)
+    }
+}
