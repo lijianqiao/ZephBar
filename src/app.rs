@@ -179,6 +179,8 @@ struct AppContext {
     pending_high_surrogate: Option<u16>,
     pending_translate_query: Option<String>,
     suppress_blur_hide: bool,
+    /// 记录 Win32 主窗口当前是否处于真实可见态，防止状态机先置 Hidden 导致跳过 `ShowWindow(SW_HIDE)`
+    window_shown: bool,
 
     paths: AppPaths,
     config_store: ConfigStore,
@@ -229,6 +231,7 @@ impl AppContext {
             pending_high_surrogate: None,
             pending_translate_query: None,
             suppress_blur_hide: false,
+            window_shown: false,
             paths,
             config_store,
             db,
@@ -251,7 +254,7 @@ impl AppContext {
     }
 
     fn toggle_launcher(&mut self) {
-        if self.state.is_visible() {
+        if should_hide_os_window(self.state.is_visible(), self.window_shown) {
             self.hide_launcher();
         } else {
             self.open_launcher(false);
@@ -302,6 +305,7 @@ impl AppContext {
         let _ = self.state.springs.step(1.0 / 60.0);
         self.render_now();
         self.sync_pill_idle_visibility();
+        self.window_shown = true;
         show_and_focus(self.hwnd);
 
         let elapsed_ms = self.clock.elapsed_ms(t_start, self.clock.now());
@@ -351,11 +355,14 @@ impl AppContext {
     }
 
     fn hide_launcher(&mut self) {
-        if !self.state.is_visible() {
+        if !should_hide_os_window(self.state.is_visible(), self.window_shown) {
             return;
         }
+        self.window_shown = false;
         ime::cancel_composition(self.hwnd);
-        self.state.hide();
+        if self.state.is_visible() {
+            self.state.hide();
+        }
         self.shared
             .latest_search_gen
             .store(self.state.generation, Ordering::Release);
@@ -402,6 +409,7 @@ impl AppContext {
         let _ = self.state.springs.step(1.0 / 60.0);
         self.render_now();
         self.sync_pill_idle_visibility();
+        self.window_shown = true;
         show_and_focus(self.hwnd);
         self.start_anim_timer();
     }
@@ -510,6 +518,7 @@ impl AppContext {
                         mode: ScriptMode::Inline,
                         ..
                     } | ItemAction::TriggerOnlineTranslate { .. }
+                        | ItemAction::OpenSettings
                 );
                 if !keep_open {
                     self.hide_launcher();
@@ -1879,9 +1888,61 @@ fn is_key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+const fn should_hide_os_window(state_visible: bool, window_shown: bool) -> bool {
+    state_visible || window_shown
+}
+
 const fn unpack_lparam_xy(lparam: LPARAM) -> (i32, i32) {
     let raw = lparam.0 as u32;
     let x = (raw & 0xFFFF) as i16 as i32;
     let y = ((raw >> 16) & 0xFFFF) as i16 as i32;
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_window_must_still_hide_after_state_machine_transitions_to_hidden() {
+        let mut state = IslandState::new();
+        state.open();
+        let mut window_shown = true;
+
+        let item = SearchItem {
+            id: "file:demo".into(),
+            title: "demo.txt".into(),
+            subtitle: r"C:\demo.txt".into(),
+            tag: "文件".into(),
+            score: 800,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::OpenFile(PathBuf::from(r"C:\demo.txt")),
+            sub_actions: Vec::new(),
+        };
+        assert!(state.apply_search_results(state.generation, vec![item]));
+
+        // 点击/回车打开文件：状态机先置 Hidden，但宿主窗口尚未真正 SW_HIDE，必须触发隐藏
+        let effect = state.on_key_enter();
+        assert!(matches!(
+            effect,
+            UiEffect::ExecuteItem {
+                action: ItemAction::OpenFile(_),
+                ..
+            }
+        ));
+        assert!(!state.is_visible());
+        assert!(should_hide_os_window(state.is_visible(), window_shown));
+
+        // 真正执行完 ShowWindow(SW_HIDE) 后，后续失焦重入不应重复隐藏
+        window_shown = false;
+        assert!(!should_hide_os_window(state.is_visible(), window_shown));
+
+        // Esc 隐藏同理：状态机先置 Hidden，宿主仍需隐藏 OS 窗口
+        state.open();
+        window_shown = true;
+        assert_eq!(state.on_key_escape(), UiEffect::HideWindow);
+        assert!(!state.is_visible());
+        assert!(should_hide_os_window(state.is_visible(), window_shown));
+    }
 }
