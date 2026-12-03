@@ -61,19 +61,11 @@ pub struct NewClipItem {
 pub struct ClipRecord {
     pub id: i64,
     pub kind: ClipKind,
-    #[allow(dead_code)]
-    pub content_hash: String,
     pub text_content: Option<String>,
     pub preview_text: String,
     pub image_path: Option<String>,
-    #[allow(dead_code)]
-    pub image_bytes: u64,
     pub color_hex: Option<String>,
     pub pinned: bool,
-    #[allow(dead_code)]
-    pub created_at: i64,
-    #[allow(dead_code)]
-    pub updated_at: i64,
 }
 
 /// 统一 SQLite 数据库句柄
@@ -228,12 +220,12 @@ impl StorageDb {
     pub fn query_clipboard_items(&self, keyword: &str, limit: usize) -> Vec<ClipRecord> {
         let kw = keyword.trim().to_lowercase();
         let sql = if kw.is_empty() {
-            "SELECT id, kind, content_hash, text_content, preview_text, image_path, image_bytes, color_hex, pinned, created_at, updated_at
+            "SELECT id, kind, text_content, preview_text, image_path, color_hex, pinned
              FROM clipboard_items
              ORDER BY pinned DESC, updated_at DESC
              LIMIT ?1"
         } else {
-            "SELECT id, kind, content_hash, text_content, preview_text, image_path, image_bytes, color_hex, pinned, created_at, updated_at
+            "SELECT id, kind, text_content, preview_text, image_path, color_hex, pinned
              FROM clipboard_items
              WHERE lower(preview_text) LIKE ?1 OR lower(COALESCE(text_content, '')) LIKE ?1
              ORDER BY pinned DESC, updated_at DESC
@@ -246,20 +238,15 @@ impl StorageDb {
 
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ClipRecord> {
             let kind_s: String = row.get(1)?;
-            let pinned_i: i64 = row.get(8)?;
-            let img_bytes_i: i64 = row.get(6)?;
+            let pinned_i: i64 = row.get(6)?;
             Ok(ClipRecord {
                 id: row.get(0)?,
                 kind: ClipKind::from_db(&kind_s),
-                content_hash: row.get(2)?,
-                text_content: row.get(3)?,
-                preview_text: row.get(4)?,
-                image_path: row.get(5)?,
-                image_bytes: img_bytes_i.max(0) as u64,
-                color_hex: row.get(7)?,
+                text_content: row.get(2)?,
+                preview_text: row.get(3)?,
+                image_path: row.get(4)?,
+                color_hex: row.get(5)?,
                 pinned: pinned_i != 0,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
             })
         };
 

@@ -124,3 +124,25 @@ pub fn save_bgra_as_png(
     let file_size = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     Ok((dst_w, dst_h, file_size))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_scaled_dimensions_should_handle_zero_small_and_extreme_aspect_ratios() {
+        assert_eq!(compute_scaled_dimensions(0, 100, 320), (1, 1));
+        assert_eq!(compute_scaled_dimensions(100, 0, 320), (1, 1));
+        assert_eq!(compute_scaled_dimensions(100, 100, 0), (1, 1));
+
+        // 小于最大边保持原尺寸不变
+        assert_eq!(compute_scaled_dimensions(200, 150, 320), (200, 150));
+
+        // 横图与竖图等比缩放
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 320), (320, 180));
+        assert_eq!(compute_scaled_dimensions(1080, 1920, 320), (180, 320));
+
+        // 极端细长比例不得缩为 0
+        assert_eq!(compute_scaled_dimensions(4000, 1, 100), (100, 1));
+    }
+}

@@ -275,3 +275,48 @@ fn read_utf16_z(buf: &[u8], offset: usize) -> Option<(String, usize)> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_list2_response_should_safely_handle_malformed_and_valid_buffers() {
+        // 1. 截断头部不得 panic
+        let mut out = Vec::new();
+        parse_list2_response(&[1, 2, 3], &mut out);
+        assert!(out.is_empty());
+
+        // 2. 恶意声称 u32::MAX 条目与越界 data_offset 必须安全退出且不 panic
+        let mut malformed = Vec::new();
+        malformed.extend_from_slice(&u32::MAX.to_le_bytes()); // totitems
+        malformed.extend_from_slice(&u32::MAX.to_le_bytes()); // numitems
+        malformed.extend_from_slice(&0u32.to_le_bytes()); // offset
+        malformed.extend_from_slice(&0u32.to_le_bytes()); // item[0].flags
+        malformed.extend_from_slice(&u32::MAX.to_le_bytes()); // item[0].data_offset 越界
+        parse_list2_response(&malformed, &mut out);
+        assert!(out.is_empty());
+
+        // 3. 合法 LIST2W 响应包应精确解码文件名、目录标志与完整路径
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&1u32.to_le_bytes()); // totitems
+        valid.extend_from_slice(&1u32.to_le_bytes()); // numitems
+        valid.extend_from_slice(&0u32.to_le_bytes()); // offset
+        let data_offset =
+            (std::mem::size_of::<List2Header>() + std::mem::size_of::<Item2Header>()) as u32;
+        valid.extend_from_slice(&EVERYTHING_IPC_ITEM_FLAG_FOLDER.to_le_bytes());
+        valid.extend_from_slice(&data_offset.to_le_bytes());
+        for ch in "报告归档\0".encode_utf16() {
+            valid.extend_from_slice(&ch.to_le_bytes());
+        }
+        for ch in "D:\\Work\0".encode_utf16() {
+            valid.extend_from_slice(&ch.to_le_bytes());
+        }
+
+        parse_list2_response(&valid, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "报告归档");
+        assert_eq!(out[0].full_path, r"D:\Work\报告归档");
+        assert!(out[0].is_dir);
+    }
+}

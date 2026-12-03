@@ -1116,28 +1116,20 @@ mod tests {
             ClipRecord {
                 id: 1,
                 kind: ClipKind::Color,
-                content_hash: "h1".into(),
                 text_content: Some("#3B82F6".into()),
                 preview_text: "#3B82F6".into(),
                 image_path: None,
-                image_bytes: 0,
                 color_hex: Some("#3B82F6".into()),
                 pinned: false,
-                created_at: 10,
-                updated_at: 10,
             },
             ClipRecord {
                 id: 2,
                 kind: ClipKind::Text,
-                content_hash: "h2".into(),
                 text_content: Some("pinned-note".into()),
                 preview_text: "pinned-note".into(),
                 image_path: None,
-                image_bytes: 0,
                 color_hex: None,
                 pinned: true,
-                created_at: 5,
-                updated_at: 5,
             },
         ];
         let mut ctx = base_ctx(&[], &rates, &empty_frec);

@@ -708,7 +708,36 @@ mod tests {
         assert_eq!(normal.len(), 1);
         assert_eq!(normal[0].name, "doc_4999.txt");
 
+        // 并行分块路径与单线程路径必须返回完全一致的排序结果
+        let single = mapped.search_cancellable_with_threshold(
+            "doc_49",
+            FileFilter::FilesOnly,
+            15,
+            usize::MAX,
+            &|| false,
+        );
+        let parallel = mapped.search_cancellable_with_threshold(
+            "doc_49",
+            FileFilter::FilesOnly,
+            15,
+            100,
+            &|| false,
+        );
+        assert_eq!(single, parallel);
+        assert_eq!(parallel.len(), 15);
+
         drop(mapped);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_and_streaming_crc32_should_match_ieee_standard_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let mut streaming = Crc32Hasher::new();
+        streaming.update(b"1234");
+        streaming.update(b"56");
+        streaming.update(b"789");
+        assert_eq!(streaming.finalize(), 0xCBF4_3926);
     }
 }

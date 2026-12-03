@@ -212,20 +212,23 @@ pub fn persist_clipboard_payload(
 }
 
 fn single_line_preview(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(max_chars.min(text.len()).saturating_add(4));
+    let mut char_count = 0usize;
     let mut prev_space = false;
     for ch in text.chars() {
-        if out.chars().count() >= max_chars {
+        if char_count >= max_chars {
             out.push('…');
             break;
         }
         if ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
+                char_count += 1;
                 prev_space = true;
             }
         } else {
             out.push(ch);
+            char_count += 1;
             prev_space = false;
         }
     }

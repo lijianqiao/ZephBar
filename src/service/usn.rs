@@ -621,3 +621,52 @@ where
         data = &data[rec_len..];
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_usn_index_should_support_upsert_delete_compact_and_cycle_guard() {
+        let mut vol = VolumeTable::new('D', 1, 100, 16);
+        vol.upsert(10, 5, "Projects", true);
+        vol.upsert(11, 10, "ZephBar", true);
+        vol.upsert(12, 11, "年度报告.docx", false);
+        vol.upsert(13, 11, "Temp.log", false);
+
+        assert_eq!(vol.alive_count, 4);
+        assert_eq!(vol.full_path(12), r"D:\Projects\ZephBar\年度报告.docx");
+
+        // 原地更新重命名 + 删除墓碑
+        vol.upsert(12, 11, "2026年度报告.docx", false);
+        vol.delete(13);
+        assert_eq!(vol.alive_count, 3);
+        assert_eq!(vol.full_path(12), r"D:\Projects\ZephBar\2026年度报告.docx");
+
+        // 构造恶意父节点环路 (20 -> 21 -> 20)，回溯完整路径必须安全中止不死循环
+        vol.upsert(20, 21, "loop_a", true);
+        vol.upsert(21, 20, "loop_b", true);
+        let loop_path = vol.full_path(20);
+        assert!(loop_path.starts_with(r"D:\"));
+
+        let index = UsnIndex::new();
+        {
+            let mut guard = index.volumes.write().unwrap();
+            guard.push(vol);
+        }
+        assert_eq!(index.stats(), (5, 1));
+
+        let files = index.search("报告", 1, 10);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "2026年度报告.docx");
+        assert_eq!(files[0].full_path, r"D:\Projects\ZephBar\2026年度报告.docx");
+
+        // 已删除的 Temp.log 不得被检索到
+        assert!(index.search("temp", 0, 10).is_empty());
+
+        // 仅搜目录时过滤掉文件
+        let dirs = index.search("zeph", 2, 10);
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].is_dir);
+    }
+}

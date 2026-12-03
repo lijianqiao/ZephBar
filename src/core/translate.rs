@@ -74,7 +74,7 @@ impl OfflineDictionary {
         let offsets_base = ZDCT_HEADER_SIZE;
         let pool_base = offsets_base + (entry_count + 1) * 4;
         if mmap.len() < pool_base {
-            return Err(ZDCT_HEADER_SIZE_ERR());
+            return Err(zdct_header_size_err());
         }
 
         Ok(Self {
@@ -162,8 +162,7 @@ impl OfflineDictionary {
     }
 }
 
-#[allow(non_snake_case)]
-fn ZDCT_HEADER_SIZE_ERR() -> ZephError {
+fn zdct_header_size_err() -> ZephError {
     ZephError::Init("ZDCT 词典头部偏移越界".to_string())
 }
 
