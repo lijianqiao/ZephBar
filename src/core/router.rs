@@ -13,7 +13,7 @@ use crate::core::apps::{AppEntry, AppLaunchTarget};
 use crate::core::calc::{RateTable, evaluate_calc_mode_items, evaluate_query};
 use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
 use crate::core::files::{FileFilter, TieredFileSearch};
-use crate::core::fuzzy::fuzzy_match_score;
+use crate::core::fuzzy::{PreparedQuery, fuzzy_match_precomputed, fuzzy_match_score};
 use crate::core::quick_note::QuickNoteEntry;
 use crate::core::scripts::{ScriptEntry, ScriptMode};
 use crate::core::translate::OfflineDictionary;
@@ -298,9 +298,12 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
     // 3. 自定义小脚本匹配（支持 "关键字 参数" 传参）
     append_script_items(trimmed, ctx.scripts, ctx.frecency, &mut results);
 
-    // 4. 本地应用索引（拼音首字母 + 模糊匹配 + Frecency 加权）
+    // 4. 本地应用索引（预计算小写名 + 拼音首字母零堆分配匹配 + Frecency 加权）
+    let prepared_query = PreparedQuery::new(trimmed);
     for app in ctx.apps {
-        if let Some(base_score) = fuzzy_match_score(trimmed, &app.name) {
+        if let Some(base_score) =
+            fuzzy_match_precomputed(&prepared_query, &app.name_lower, &app.initials)
+        {
             let bonus = ctx.frecency.get(&app.id).copied().unwrap_or(0);
             let sub_actions = match &app.launch {
                 AppLaunchTarget::Path(p) => vec![
@@ -395,7 +398,7 @@ pub fn supplement_file_results(
     query: &str,
     ctx: &SearchContext<'_>,
     mut base_items: Vec<SearchItem>,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<SearchItem>> {
     let trimmed = query.trim();
     if trimmed.is_empty() || is_cancelled() {
@@ -712,17 +715,26 @@ fn append_script_items(
         Some((head, tail)) => (head.trim(), Some(tail.trim()).filter(|s| !s.is_empty())),
         None => (query, None),
     };
+    let prepared_full = PreparedQuery::new(query);
+    let prepared_cmd = arg_part.map(|_| PreparedQuery::new(cmd_part));
 
     for script in scripts {
-        let match_key = if script.accepts_args && arg_part.is_some() {
-            cmd_part
+        let match_query = if script.accepts_args
+            && let Some(ref pq) = prepared_cmd
+        {
+            pq
         } else {
-            query
+            &prepared_full
         };
-        let score = fuzzy_match_score(match_key, &script.keyword)
-            .into_iter()
-            .chain(fuzzy_match_score(match_key, &script.title))
-            .max();
+        let score =
+            fuzzy_match_precomputed(match_query, &script.keyword_lower, &script.keyword_initials)
+                .into_iter()
+                .chain(fuzzy_match_precomputed(
+                    match_query,
+                    &script.title_lower,
+                    &script.title_initials,
+                ))
+                .max();
 
         let Some(base_score) = score else {
             continue;
@@ -782,7 +794,7 @@ fn query_file_items_cancellable(
     filter: FileFilter,
     frecency: &HashMap<String, i32>,
     limit: usize,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<SearchItem> {
     let Some(engine) = files else {
         return Vec::new();
@@ -1066,18 +1078,18 @@ mod tests {
     #[test]
     fn calc_should_rank_top_and_frecency_should_reorder_apps() {
         let apps = vec![
-            AppEntry {
-                id: "app:wxdevtools".into(),
-                name: "微信开发者工具".into(),
-                launch: AppLaunchTarget::UwpAumid("dev".into()),
-                subtitle: "dev".into(),
-            },
-            AppEntry {
-                id: "app:wechat".into(),
-                name: "微信".into(),
-                launch: AppLaunchTarget::UwpAumid("wx".into()),
-                subtitle: "wx".into(),
-            },
+            AppEntry::new(
+                "app:wxdevtools".into(),
+                "微信开发者工具".into(),
+                "dev".into(),
+                AppLaunchTarget::UwpAumid("dev".into()),
+            ),
+            AppEntry::new(
+                "app:wechat".into(),
+                "微信".into(),
+                "wx".into(),
+                AppLaunchTarget::UwpAumid("wx".into()),
+            ),
         ];
         let rates = RateTable::default();
         let empty_frec = HashMap::new();
@@ -1150,16 +1162,16 @@ mod tests {
     fn scripts_and_translate_mode_should_route_correctly() {
         let rates = RateTable::default();
         let empty_frec = HashMap::new();
-        let scripts = vec![ScriptEntry {
-            id: "script:flush".into(),
-            keyword: "flushdns".into(),
-            title: "刷新 DNS 缓存".into(),
-            path: PathBuf::from(r"C:\scripts\flush.bat"),
-            ext: "bat".into(),
-            mode: ScriptMode::Inline,
-            accepts_args: true,
-            require_confirm: true,
-        }];
+        let scripts = vec![ScriptEntry::new(
+            "script:flush".into(),
+            "flushdns".into(),
+            "刷新 DNS 缓存".into(),
+            PathBuf::from(r"C:\scripts\flush.bat"),
+            "bat".into(),
+            ScriptMode::Inline,
+            true,
+            true,
+        )];
         let mut ctx = base_ctx(&[], &rates, &empty_frec);
         ctx.scripts = &scripts;
 

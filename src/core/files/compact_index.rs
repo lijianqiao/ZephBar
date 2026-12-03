@@ -5,14 +5,20 @@
 //!    - 64 字节固定 Header（魔数、版本、节点数、字符串池偏移与长度、CRC32 校验）；
 //!    - 每条仅 16 字节的定长节点表（`parent_id`、`name_offset`、`name_len`、`flags`、`mtime_sec`）；
 //!    - 连续紧密排列的 UTF-8 文件名字符串池（零指针碎片）；
-//! 2. 运行期通过只读 `memmap2::Mmap` 映射文件，平时不计入主程序私有工作集内存；
-//! 3. 搜索时在原始字节切片上执行零堆分配 ASCII 大小写不敏感 / UTF-8 字节快筛（每 4,096 节点检测一次取消令牌），
+//! 2. 写盘时采用 256 项查表流式 CRC32 + `BufWriter` 分块刷盘，避免构造额外百兆拼接缓冲；
+//! 3. 运行期通过只读 `memmap2::Mmap` 映射文件，平时不计入主程序私有工作集内存；
+//! 4. 搜索时结合 `memchr` SIMD 跳扫、`BinaryHeap` Top-K 维护与 `std::thread::scope` 多核分块并发扫描（每 4,096 节点检测一次取消令牌），
 //!    仅对最终 Top-K 命中结果校验 UTF-8 并沿 `parent_id` 回溯拼出完整 Windows 路径。
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
+use std::thread;
 
+use memchr::memmem;
 use memmap2::Mmap;
 
 use crate::core::files::{FileFilter, FileMatch};
@@ -22,6 +28,7 @@ const MAGIC: &[u8; 4] = b"ZIDX";
 const FORMAT_VERSION: u16 = 1;
 const HEADER_SIZE: usize = 64;
 const ENTRY_SIZE: usize = 16;
+const PARALLEL_SCAN_THRESHOLD: usize = 250_000;
 pub const NO_PARENT: u32 = u32::MAX;
 
 /// 内存索引构建器（供后台低优先级遍历线程收集并原子写盘）
@@ -64,29 +71,23 @@ impl IndexBuilder {
         id
     }
 
-    /// 原子写出 `file_index.zidx`（先写 `.tmp` 并校验 CRC32，再重命名替换）
+    /// 原子写出 `file_index.zidx`（流式查表 CRC32 + `BufWriter` 写 `.tmp`，再原子重命名替换，零额外整包内存副本）
     pub fn write_atomic(&self, path: &Path) -> ZephResult<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| ZephError::Init(format!("创建索引目录失败: {e}")))?;
+            fs::create_dir_all(parent)?;
         }
 
         let node_count = self.nodes.len() as u32;
         let string_pool_offset = (HEADER_SIZE + self.nodes.len() * ENTRY_SIZE) as u64;
         let string_pool_len = self.string_pool.len() as u64;
 
-        let mut payload =
-            Vec::with_capacity(self.nodes.len() * ENTRY_SIZE + self.string_pool.len());
+        let mut hasher = Crc32Hasher::new();
         for node in &self.nodes {
-            payload.extend_from_slice(&node.parent_id.to_le_bytes());
-            payload.extend_from_slice(&node.name_offset.to_le_bytes());
-            payload.extend_from_slice(&node.name_len.to_le_bytes());
-            payload.extend_from_slice(&node.flags.to_le_bytes());
-            payload.extend_from_slice(&node.mtime_sec.to_le_bytes());
+            hasher.update(&encode_raw_node(*node));
         }
-        payload.extend_from_slice(&self.string_pool);
+        hasher.update(&self.string_pool);
+        let crc = hasher.finalize();
 
-        let crc = crc32_ieee(&payload);
         let mut header = [0u8; HEADER_SIZE];
         header[0..4].copy_from_slice(MAGIC);
         header[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -98,23 +99,36 @@ impl IndexBuilder {
 
         let tmp = path.with_extension("zidx.tmp");
         {
-            let mut file = File::create(&tmp).map_err(|e| {
-                ZephError::Init(format!("创建临时索引 {} 失败: {e}", tmp.display()))
-            })?;
-            file.write_all(&header)
-                .and_then(|_| file.write_all(&payload))
-                .and_then(|_| file.sync_all())
-                .map_err(|e| ZephError::Init(format!("写入索引失败: {e}")))?;
+            let file = File::create(&tmp)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            writer.write_all(&header)?;
+            for node in &self.nodes {
+                writer.write_all(&encode_raw_node(*node))?;
+            }
+            writer.write_all(&self.string_pool)?;
+            writer.flush()?;
+            let inner = writer.into_inner().map_err(|e| e.into_error())?;
+            inner.sync_all()?;
         }
 
         // Windows 上目标已存在时 fs::rename 行为受版本影响，先移除再重命名或直接替换
         if path.exists() {
             let _ = fs::remove_file(path);
         }
-        fs::rename(&tmp, path)
-            .map_err(|e| ZephError::Init(format!("替换索引 {} 失败: {e}", path.display())))?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
+}
+
+#[inline]
+fn encode_raw_node(node: RawNode) -> [u8; ENTRY_SIZE] {
+    let mut buf = [0u8; ENTRY_SIZE];
+    buf[0..4].copy_from_slice(&node.parent_id.to_le_bytes());
+    buf[4..8].copy_from_slice(&node.name_offset.to_le_bytes());
+    buf[8..10].copy_from_slice(&node.name_len.to_le_bytes());
+    buf[10..12].copy_from_slice(&node.flags.to_le_bytes());
+    buf[12..16].copy_from_slice(&node.mtime_sec.to_le_bytes());
+    buf
 }
 
 /// 只读内存映射后的全盘紧凑索引
@@ -178,13 +192,30 @@ impl MappedFileIndex {
         self.search_cancellable(query, filter, limit, &|| false)
     }
 
-    /// 零堆分配、可随时中断的百万级全盘文件快筛（每 4,096 个节点检测一次取消令牌）
+    /// 零堆分配、SIMD 加速、可随时中断的百万级全盘文件快筛（>25 万节点自动启用 4 核分块并发）
     pub fn search_cancellable(
         &self,
         query: &str,
         filter: FileFilter,
         limit: usize,
-        is_cancelled: &dyn Fn() -> bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<FileMatch> {
+        self.search_cancellable_with_threshold(
+            query,
+            filter,
+            limit,
+            PARALLEL_SCAN_THRESHOLD,
+            is_cancelled,
+        )
+    }
+
+    pub(crate) fn search_cancellable_with_threshold(
+        &self,
+        query: &str,
+        filter: FileFilter,
+        limit: usize,
+        parallel_threshold: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<FileMatch> {
         let q = query.trim();
         if q.is_empty() || limit == 0 || is_cancelled() {
@@ -197,15 +228,108 @@ impl MappedFileIndex {
             return Vec::new();
         }
 
+        let matcher = QueryMatcher::new(q_bytes);
         // 收集候选 (score, mtime, node_id)，保留 4 倍容量供路径深度与修改时间二次排序
         let scan_cap = limit.saturating_mul(4).max(40);
-        let mut hits: Vec<(i32, u32, usize)> = Vec::with_capacity(scan_cap);
-        let mut min_score = i32::MIN;
-        let mut min_mtime = 0u32;
 
-        for idx in 0..self.node_count {
+        let mut merged_heap: BinaryHeap<Reverse<(i32, u32, usize)>> =
+            if self.node_count > parallel_threshold {
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 4);
+                let chunk_size = self.node_count.div_ceil(workers);
+                let partial_heaps: Vec<BinaryHeap<Reverse<(i32, u32, usize)>>> =
+                    thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for worker in 0..workers {
+                            let start = worker * chunk_size;
+                            if start >= self.node_count {
+                                break;
+                            }
+                            let end = (start + chunk_size).min(self.node_count);
+                            let m_ref = &matcher;
+                            handles.push(scope.spawn(move || {
+                                self.scan_range(
+                                    start..end,
+                                    m_ref,
+                                    q_len,
+                                    filter,
+                                    scan_cap,
+                                    is_cancelled,
+                                )
+                            }));
+                        }
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+
+                if is_cancelled() {
+                    return Vec::new();
+                }
+
+                let mut combined = BinaryHeap::with_capacity(scan_cap + 1);
+                for heap in partial_heaps {
+                    for Reverse(item) in heap {
+                        push_top_k(&mut combined, scan_cap, item);
+                    }
+                }
+                combined
+            } else {
+                self.scan_range(
+                    0..self.node_count,
+                    &matcher,
+                    q_len,
+                    filter,
+                    scan_cap,
+                    is_cancelled,
+                )
+            };
+
+        if is_cancelled() {
+            return Vec::new();
+        }
+
+        let mut hits: Vec<(i32, u32, usize)> = Vec::with_capacity(merged_heap.len());
+        while let Some(Reverse(item)) = merged_heap.pop() {
+            hits.push(item);
+        }
+        hits.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        hits.truncate(limit);
+
+        hits.into_iter()
+            .filter_map(|(_, mtime_sec, idx)| {
+                let entry = self.read_node(idx);
+                let name = self.read_name(entry)?.to_string();
+                let full_path = self.reconstruct_path(idx)?;
+                Some(FileMatch {
+                    name,
+                    full_path,
+                    is_dir: (entry.flags & 1) != 0,
+                    mtime_sec,
+                })
+            })
+            .collect()
+    }
+
+    fn scan_range(
+        &self,
+        range: Range<usize>,
+        matcher: &QueryMatcher<'_>,
+        q_len: usize,
+        filter: FileFilter,
+        scan_cap: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> BinaryHeap<Reverse<(i32, u32, usize)>> {
+        let mut heap: BinaryHeap<Reverse<(i32, u32, usize)>> =
+            BinaryHeap::with_capacity(scan_cap + 1);
+
+        for idx in range {
             if (idx & 0x0FFF) == 0 && is_cancelled() {
-                return Vec::new();
+                return BinaryHeap::new();
             }
 
             let entry = self.read_node(idx);
@@ -223,49 +347,15 @@ impl MappedFileIndex {
             let Some(name_bytes) = self.read_name_bytes(entry) else {
                 continue;
             };
-            let Some(pos) = find_bytes_ascii_ci(name_bytes, q_bytes) else {
+            let Some(pos) = matcher.find(name_bytes) else {
                 continue;
             };
 
             let score = score_matched_name(name_bytes, q_len, pos);
-
-            if hits.len() < scan_cap {
-                hits.push((score, entry.mtime_sec, idx));
-                if hits.len() == scan_cap {
-                    hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                    let last = hits[scan_cap - 1];
-                    min_score = last.0;
-                    min_mtime = last.1;
-                }
-            } else if score > min_score || (score == min_score && entry.mtime_sec > min_mtime) {
-                hits[scan_cap - 1] = (score, entry.mtime_sec, idx);
-                hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                let last = hits[scan_cap - 1];
-                min_score = last.0;
-                min_mtime = last.1;
-            }
+            push_top_k(&mut heap, scan_cap, (score, entry.mtime_sec, idx));
         }
 
-        if is_cancelled() {
-            return Vec::new();
-        }
-
-        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        hits.truncate(limit);
-
-        hits.into_iter()
-            .filter_map(|(_, mtime_sec, idx)| {
-                let entry = self.read_node(idx);
-                let name = self.read_name(entry)?.to_string();
-                let full_path = self.reconstruct_path(idx)?;
-                Some(FileMatch {
-                    name,
-                    full_path,
-                    is_dir: (entry.flags & 1) != 0,
-                    mtime_sec,
-                })
-            })
-            .collect()
+        heap
     }
 
     fn read_node(&self, idx: usize) -> RawNode {
@@ -329,7 +419,75 @@ impl MappedFileIndex {
     }
 }
 
-/// 零堆分配、UTF-8 安全的字节子串匹配（ASCII 忽略大小写，中文等非 ASCII 字节精确匹配）
+#[inline]
+fn push_top_k(
+    heap: &mut BinaryHeap<Reverse<(i32, u32, usize)>>,
+    cap: usize,
+    item: (i32, u32, usize),
+) {
+    if heap.len() < cap {
+        heap.push(Reverse(item));
+    } else if let Some(&Reverse(min_item)) = heap.peek()
+        && (item.0, item.1) > (min_item.0, min_item.1)
+    {
+        heap.pop();
+        heap.push(Reverse(item));
+    }
+}
+
+/// 预编译 SIMD 查询匹配器：无 ASCII 字母时走整串 `memmem::Finder`，含字母时走 `memchr2`/`memchr` SIMD 首字节跳扫
+pub(crate) enum QueryMatcher<'a> {
+    ExactBytes(Box<memmem::Finder<'a>>),
+    AsciiCiFirstAlpha {
+        first_lower: u8,
+        first_upper: u8,
+        needle_lower: &'a [u8],
+    },
+    AsciiCiFirstExact {
+        first: u8,
+        needle_lower: &'a [u8],
+    },
+}
+
+impl<'a> QueryMatcher<'a> {
+    pub(crate) fn new(needle_lower: &'a [u8]) -> Self {
+        if !needle_lower.iter().any(|b| b.is_ascii_alphabetic()) {
+            Self::ExactBytes(Box::new(memmem::Finder::new(needle_lower)))
+        } else {
+            let first = needle_lower[0];
+            if first.is_ascii_lowercase() {
+                Self::AsciiCiFirstAlpha {
+                    first_lower: first,
+                    first_upper: first - 32,
+                    needle_lower,
+                }
+            } else {
+                Self::AsciiCiFirstExact {
+                    first,
+                    needle_lower,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::ExactBytes(finder) => finder.find(haystack),
+            Self::AsciiCiFirstAlpha {
+                first_lower,
+                first_upper,
+                needle_lower,
+            } => find_ascii_ci_alpha(haystack, *first_lower, *first_upper, needle_lower),
+            Self::AsciiCiFirstExact {
+                first,
+                needle_lower,
+            } => find_ascii_ci_exact(haystack, *first, needle_lower),
+        }
+    }
+}
+
+/// 零堆分配、SIMD 加速且 UTF-8 安全的字节子串匹配（ASCII 忽略大小写，中文等非 ASCII 字节精确匹配）
 ///
 /// 要求调用方预先将 `needle_lower` 转为小写 UTF-8 字节串。因 UTF-8 多字节序列的所有字节均 >= 0x80，
 /// 永远不会与 ASCII 字母区间重叠，故单次字节扫描即可兼顾英文、中文与中英混合文件名。
@@ -344,30 +502,53 @@ pub fn find_bytes_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize
     }
 
     let first = needle_lower[0];
-    let last_start = haystack.len() - n_len;
-
     if first.is_ascii_lowercase() {
-        let first_upper = first - 32;
-        for i in 0..=last_start {
-            let b = haystack[i];
-            if b != first && b != first_upper {
-                continue;
-            }
-            if n_len == 1 || bytes_eq_ascii_ci(&haystack[i + 1..i + n_len], &needle_lower[1..]) {
-                return Some(i);
-            }
-        }
+        find_ascii_ci_alpha(haystack, first, first - 32, needle_lower)
     } else {
-        for i in 0..=last_start {
-            if haystack[i] != first {
-                continue;
-            }
-            if n_len == 1 || bytes_eq_ascii_ci(&haystack[i + 1..i + n_len], &needle_lower[1..]) {
-                return Some(i);
-            }
-        }
+        find_ascii_ci_exact(haystack, first, needle_lower)
     }
+}
 
+#[inline]
+fn find_ascii_ci_alpha(
+    haystack: &[u8],
+    first_lower: u8,
+    first_upper: u8,
+    needle_lower: &[u8],
+) -> Option<usize> {
+    let n_len = needle_lower.len();
+    if n_len > haystack.len() {
+        return None;
+    }
+    let search_end = haystack.len() - n_len + 1;
+    let mut offset = 0usize;
+    while offset < search_end {
+        let rel = memchr::memchr2(first_lower, first_upper, &haystack[offset..search_end])?;
+        let pos = offset + rel;
+        if n_len == 1 || bytes_eq_ascii_ci(&haystack[pos + 1..pos + n_len], &needle_lower[1..]) {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+#[inline]
+fn find_ascii_ci_exact(haystack: &[u8], first: u8, needle_lower: &[u8]) -> Option<usize> {
+    let n_len = needle_lower.len();
+    if n_len > haystack.len() {
+        return None;
+    }
+    let search_end = haystack.len() - n_len + 1;
+    let mut offset = 0usize;
+    while offset < search_end {
+        let rel = memchr::memchr(first, &haystack[offset..search_end])?;
+        let pos = offset + rel;
+        if n_len == 1 || bytes_eq_ascii_ci(&haystack[pos + 1..pos + n_len], &needle_lower[1..]) {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
     None
 }
 
@@ -396,17 +577,58 @@ fn score_matched_name(name_bytes: &[u8], q_len: usize, pos: usize) -> i32 {
     (560 - (pos as i32) * 4).max(380)
 }
 
-/// 标准 IEEE 802.3 CRC32（无需额外依赖）
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+/// 编译期生成的 256 项 IEEE 802.3 CRC32 查找表（比逐 bit 循环快 8~10 倍）
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+/// 零堆分配流式 IEEE 802.3 CRC32 计算器
+pub struct Crc32Hasher {
+    state: u32,
+}
+
+impl Crc32Hasher {
+    pub const fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &byte in data {
+            let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+        self.state = crc;
+    }
+
+    #[inline]
+    pub const fn finalize(self) -> u32 {
+        !self.state
+    }
+}
+
+/// 标准 IEEE 802.3 CRC32（256 项查表加速，零额外依赖）
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 #[cfg(test)]

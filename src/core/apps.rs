@@ -29,6 +29,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
+use crate::core::fuzzy::extract_initials;
 use crate::error::{ZephError, ZephResult};
 
 /// 应用启动目标类型
@@ -40,13 +41,30 @@ pub enum AppLaunchTarget {
     UwpAumid(String),
 }
 
-/// 索引到的单个应用条目
+/// 索引到的单个应用条目（扫描阶段即预计算小写名与拼音首字母，按键匹配时零堆分配）
 #[derive(Debug, Clone)]
 pub struct AppEntry {
     pub id: String,
     pub name: String,
+    pub name_lower: String,
+    pub initials: String,
     pub launch: AppLaunchTarget,
     pub subtitle: String,
+}
+
+impl AppEntry {
+    pub fn new(id: String, name: String, subtitle: String, launch: AppLaunchTarget) -> Self {
+        let name_lower = name.to_lowercase();
+        let initials = extract_initials(&name);
+        Self {
+            id,
+            name,
+            name_lower,
+            initials,
+            launch,
+            subtitle,
+        }
+    }
 }
 
 /// 扫描全部本机已安装应用（应在后台线程调用，内部独立初始化并释放 COM）
@@ -228,12 +246,12 @@ fn scan_shortcuts_dir(
             continue;
         }
 
-        out.push(AppEntry {
-            id: key,
-            name: stem.to_string(),
-            subtitle: resolved.display().to_string(),
-            launch: AppLaunchTarget::Path(path),
-        });
+        out.push(AppEntry::new(
+            key,
+            stem.to_string(),
+            resolved.display().to_string(),
+            AppLaunchTarget::Path(path),
+        ));
     }
 }
 
@@ -297,12 +315,12 @@ fn scan_uwp_apps(out: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
                 {
                     let key = format!("uwp:{}", name.to_lowercase());
                     if seen.insert(key.clone()) {
-                        out.push(AppEntry {
-                            id: key,
+                        out.push(AppEntry::new(
+                            key,
                             name,
-                            subtitle: format!("Windows 应用 · {aumid}"),
-                            launch: AppLaunchTarget::UwpAumid(aumid),
-                        });
+                            format!("Windows 应用 · {aumid}"),
+                            AppLaunchTarget::UwpAumid(aumid),
+                        ));
                     }
                 }
                 CoTaskMemFree(Some(pidl.cast()));
@@ -362,12 +380,12 @@ fn scan_path_executables(out: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            out.push(AppEntry {
-                id: key,
-                name: stem.to_string(),
-                subtitle: path.display().to_string(),
-                launch: AppLaunchTarget::Path(path),
-            });
+            out.push(AppEntry::new(
+                key,
+                stem.to_string(),
+                path.display().to_string(),
+                AppLaunchTarget::Path(path),
+            ));
         }
     }
 }

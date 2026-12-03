@@ -107,7 +107,7 @@ impl TieredFileSearch {
         query: &str,
         filter: FileFilter,
         limit: usize,
-        is_cancelled: &dyn Fn() -> bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<FileMatch> {
         if query.trim().is_empty() || limit == 0 || is_cancelled() {
             return Vec::new();

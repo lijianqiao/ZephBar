@@ -197,7 +197,7 @@ impl LocalWalkBackend {
         query: &str,
         filter: FileFilter,
         limit: usize,
-        is_cancelled: &dyn Fn() -> bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<FileMatch> {
         let q = query.trim();
         if q.is_empty() || limit == 0 || is_cancelled() {

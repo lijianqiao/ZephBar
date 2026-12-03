@@ -388,54 +388,95 @@ pub fn extract_initials(candidate: &str) -> String {
     out
 }
 
-/// 对 `(query, candidate)` 计算综合模糊匹配分；不匹配返回 `None`
-pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+/// 预计算后的查询对象（单次转小写与字符拆解，供零堆分配批量匹配复用）
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    lower: String,
+    chars: Vec<char>,
+    is_ascii: bool,
+}
+
+impl PreparedQuery {
+    pub fn new(raw: &str) -> Self {
+        let lower = raw.trim().to_lowercase();
+        let is_ascii = lower.is_ascii();
+        let chars: Vec<char> = lower.chars().collect();
+        Self {
+            lower,
+            chars,
+            is_ascii,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lower.is_empty()
+    }
+}
+
+/// 对预计算好的候选词小写名与拼音首字母执行零堆分配模糊匹配
+pub fn fuzzy_match_precomputed(
+    query: &PreparedQuery,
+    cand_lower: &str,
+    cand_initials: &str,
+) -> Option<i32> {
+    if query.is_empty() {
         return Some(0);
     }
-    let c = candidate.to_lowercase();
+    let q = query.lower.as_str();
 
     // 1. 完全相等
-    if c == q {
+    if cand_lower == q {
         return Some(1000);
     }
 
     // 2. 前缀匹配（越短越精确）
-    if c.starts_with(&q) {
-        let len_bonus = 60i32.saturating_sub(c.chars().count() as i32).max(0);
+    if cand_lower.starts_with(q) {
+        let len_bonus = 60i32
+            .saturating_sub(cand_lower.chars().count() as i32)
+            .max(0);
         return Some(760 + len_bonus);
     }
 
     // 3. 汉字拼音首字母 / 英文驼峰词首匹配（如 wx -> 微信，vsc -> Visual Studio Code）
-    if q.is_ascii() {
-        let initials = extract_initials(candidate);
-        if !initials.is_empty() {
-            if initials == q {
-                return Some(680);
-            }
-            if initials.starts_with(&q) {
-                let len_bonus = 30i32.saturating_sub(initials.len() as i32).max(0);
-                return Some(620 + len_bonus);
-            }
-            if let Some(pos) = initials.find(&q) {
-                return Some(540 - (pos as i32 * 8));
-            }
+    if query.is_ascii && !cand_initials.is_empty() {
+        if cand_initials == q {
+            return Some(680);
+        }
+        if cand_initials.starts_with(q) {
+            let len_bonus = 30i32.saturating_sub(cand_initials.len() as i32).max(0);
+            return Some(620 + len_bonus);
+        }
+        if let Some(pos) = cand_initials.find(q) {
+            return Some(540 - (pos as i32 * 8));
         }
     }
 
     // 4. 连续子串匹配
-    if let Some(byte_pos) = c.find(&q) {
-        let char_pos = c[..byte_pos].chars().count() as i32;
+    if let Some(byte_pos) = cand_lower.find(q) {
+        let char_pos = cand_lower[..byte_pos].chars().count() as i32;
         return Some((500 - char_pos * 4).max(320));
     }
 
-    // 5. 容错子序列匹配（按序命中，奖励连续字符与词首位置）
-    subsequence_score(&q, &c)
+    // 5. 容错子序列匹配（复用 query.chars，零堆分配）
+    subsequence_score_chars(&query.chars, cand_lower)
 }
 
-fn subsequence_score(query: &str, candidate: &str) -> Option<i32> {
-    let q_chars: Vec<char> = query.chars().collect();
+/// 对 `(query, candidate)` 计算综合模糊匹配分；不匹配返回 `None`
+pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
+    let prepared = PreparedQuery::new(query);
+    if prepared.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_lowercase();
+    let cand_initials = if prepared.is_ascii {
+        extract_initials(candidate)
+    } else {
+        String::new()
+    };
+    fuzzy_match_precomputed(&prepared, &cand_lower, &cand_initials)
+}
+
+fn subsequence_score_chars(q_chars: &[char], candidate: &str) -> Option<i32> {
     if q_chars.is_empty() {
         return Some(0);
     }

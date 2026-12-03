@@ -2,12 +2,14 @@
 //!
 //! 实现流程：
 //! 1. 枚举本机固定 NTFS 分区（`A:`..`Z:`，经 `GetDriveTypeW` 与 `GetVolumeInformationW` 确认文件系统为 `"NTFS"`）；
-//! 2. 以只读句柄打开盘卷（`\\.\C:`），调用 `FSCTL_QUERY_USN_JOURNAL` 与 `FSCTL_ENUM_USN_DATA` 将 MFT 记录快速构建为
-//!    按盘符分区的轻量父子哈希表（仅保留 48-bit File Reference Number、父节点 FRN、UTF-8 文件名与目录标志）；
-//! 3. 启动轻量监听线程通过 `FSCTL_READ_USN_JOURNAL` 消费创建/删除/重命名事件实现毫秒级热更新；
-//! 4. 收到 `QUERY` 请求时直接线性匹配文件名，仅对命中的 Top-N 结果回溯父链路拼接完整路径。
+//! 2. 以只读句柄打开盘卷（`\\.\C:`），调用 `FSCTL_QUERY_USN_JOURNAL` 与 `FSCTL_ENUM_USN_DATA` 将 MFT 记录构建为
+//!    扁平连续存储结构（`Vec<UsnSlot>` + 连续 `name_pool: Vec<u8>` + `frn_to_slot: HashMap<u64, u32>`），
+//!    消除百万级独立 `String` 堆碎片并将服务常驻内存压低一半以上；
+//! 3. 启动轻量监听线程通过 `FSCTL_READ_USN_JOURNAL` 消费创建/删除/重命名事件，墓碑比例超阈时自动原地紧缩；
+//! 4. 收到 `QUERY` 请求时顺序扫描连续槽位并结合 `memchr` SIMD 匹配与 `BinaryHeap` Top-K，仅对最终命中回溯完整路径。
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -27,18 +29,21 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::core::files::compact_index::find_bytes_ascii_ci;
+use crate::core::files::compact_index::QueryMatcher;
 use crate::ipc::protocol::IpcFileHit;
 
 const DRIVE_FIXED_TYPE: u32 = 3;
 const GENERIC_READ_FLAG: u32 = 0x8000_0000;
 const FRN_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-#[derive(Debug, Clone)]
-struct UsnNode {
+#[derive(Debug, Clone, Copy)]
+struct UsnSlot {
+    frn: u64,
     parent_frn: u64,
-    name: String,
+    name_offset: u32,
+    name_len: u16,
     is_dir: bool,
+    alive: bool,
 }
 
 #[derive(Debug)]
@@ -47,17 +52,145 @@ struct VolumeTable {
     root_prefix: String,
     journal_id: u64,
     next_usn: i64,
-    nodes: HashMap<u64, UsnNode>,
+    slots: Vec<UsnSlot>,
+    name_pool: Vec<u8>,
+    frn_to_slot: HashMap<u64, u32>,
+    alive_count: usize,
+    dead_pool_bytes: usize,
 }
 
 impl VolumeTable {
+    fn new(drive_letter: char, journal_id: u64, next_usn: i64, cap: usize) -> Self {
+        Self {
+            drive_letter,
+            root_prefix: format!(r"{drive_letter}:\"),
+            journal_id,
+            next_usn,
+            slots: Vec::with_capacity(cap),
+            name_pool: Vec::with_capacity(cap.saturating_mul(24)),
+            frn_to_slot: HashMap::with_capacity(cap),
+            alive_count: 0,
+            dead_pool_bytes: 0,
+        }
+    }
+
+    fn slot_name_bytes(&self, slot: UsnSlot) -> &[u8] {
+        let start = slot.name_offset as usize;
+        let end = start.saturating_add(slot.name_len as usize);
+        self.name_pool.get(start..end).unwrap_or(&[])
+    }
+
+    fn slot_name(&self, slot: UsnSlot) -> &str {
+        std::str::from_utf8(self.slot_name_bytes(slot)).unwrap_or("")
+    }
+
+    fn upsert(&mut self, frn: u64, parent_frn: u64, name: &str, is_dir: bool) {
+        let frn = frn & FRN_MASK_48;
+        let parent_frn = parent_frn & FRN_MASK_48;
+        let name_bytes = name.as_bytes();
+        let clipped_len = name_bytes.len().min(u16::MAX as usize);
+        let Ok(name_offset) = u32::try_from(self.name_pool.len()) else {
+            return;
+        };
+        self.name_pool.extend_from_slice(&name_bytes[..clipped_len]);
+
+        if let Some(&slot_idx) = self.frn_to_slot.get(&frn)
+            && let Some(slot) = self.slots.get_mut(slot_idx as usize)
+        {
+            if slot.alive {
+                self.dead_pool_bytes = self.dead_pool_bytes.saturating_add(slot.name_len as usize);
+            } else {
+                self.alive_count += 1;
+            }
+            slot.parent_frn = parent_frn;
+            slot.name_offset = name_offset;
+            slot.name_len = clipped_len as u16;
+            slot.is_dir = is_dir;
+            slot.alive = true;
+            return;
+        }
+
+        let Ok(slot_idx) = u32::try_from(self.slots.len()) else {
+            return;
+        };
+        self.slots.push(UsnSlot {
+            frn,
+            parent_frn,
+            name_offset,
+            name_len: clipped_len as u16,
+            is_dir,
+            alive: true,
+        });
+        self.frn_to_slot.insert(frn, slot_idx);
+        self.alive_count += 1;
+    }
+
+    fn delete(&mut self, frn: u64) {
+        let frn = frn & FRN_MASK_48;
+        if let Some(slot_idx) = self.frn_to_slot.remove(&frn)
+            && let Some(slot) = self.slots.get_mut(slot_idx as usize)
+            && slot.alive
+        {
+            slot.alive = false;
+            self.alive_count = self.alive_count.saturating_sub(1);
+            self.dead_pool_bytes = self.dead_pool_bytes.saturating_add(slot.name_len as usize);
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let dead_slots = self.slots.len().saturating_sub(self.alive_count);
+        let need_slot_compact = self.slots.len() > 4096 && dead_slots * 4 > self.slots.len();
+        let need_pool_compact =
+            self.dead_pool_bytes > 1024 * 1024 && self.dead_pool_bytes * 2 > self.name_pool.len();
+        if !need_slot_compact && !need_pool_compact {
+            return;
+        }
+
+        let mut new_slots = Vec::with_capacity(self.alive_count);
+        let mut new_pool =
+            Vec::with_capacity(self.name_pool.len().saturating_sub(self.dead_pool_bytes));
+        let mut new_map = HashMap::with_capacity(self.alive_count);
+
+        for slot in &self.slots {
+            if !slot.alive {
+                continue;
+            }
+            let bytes = self.slot_name_bytes(*slot);
+            let Ok(offset) = u32::try_from(new_pool.len()) else {
+                break;
+            };
+            let Ok(new_idx) = u32::try_from(new_slots.len()) else {
+                break;
+            };
+            new_pool.extend_from_slice(bytes);
+            new_slots.push(UsnSlot {
+                frn: slot.frn,
+                parent_frn: slot.parent_frn,
+                name_offset: offset,
+                name_len: bytes.len().min(u16::MAX as usize) as u16,
+                is_dir: slot.is_dir,
+                alive: true,
+            });
+            new_map.insert(slot.frn, new_idx);
+        }
+
+        self.slots = new_slots;
+        self.name_pool = new_pool;
+        self.frn_to_slot = new_map;
+        self.alive_count = self.slots.len();
+        self.dead_pool_bytes = 0;
+    }
+
     fn full_path(&self, frn: u64) -> String {
         let mut parts: Vec<&str> = Vec::with_capacity(8);
         let mut cur = frn & FRN_MASK_48;
         let mut steps = 0usize;
-        while let Some(node) = self.nodes.get(&cur) {
-            parts.push(&node.name);
-            let parent = node.parent_frn & FRN_MASK_48;
+        while let Some(&slot_idx) = self.frn_to_slot.get(&cur)
+            && let Some(&slot) = self.slots.get(slot_idx as usize)
+            && slot.alive
+        {
+            parts.push(self.slot_name(slot));
+            let parent = slot.parent_frn & FRN_MASK_48;
             if parent == 0 || parent == cur || parent == 5 || steps > 64 {
                 break;
             }
@@ -97,7 +230,7 @@ impl UsnIndex {
         let Ok(guard) = self.volumes.read() else {
             return (0, 0);
         };
-        let count: usize = guard.iter().map(|v| v.nodes.len()).sum();
+        let count: usize = guard.iter().map(|v| v.alive_count).sum();
         (count as u64, guard.len() as u32)
     }
 
@@ -129,7 +262,7 @@ impl UsnIndex {
             });
     }
 
-    /// 按关键词与类型过滤查询（零堆分配字节快筛，仅对最终 Top-K 命中回溯完整路径）
+    /// 按关键词与类型过滤查询（顺序扫描连续槽位 + SIMD 匹配 + BinaryHeap Top-K，仅对最终命中回溯完整路径）
     pub fn search(&self, query: &str, filter: u8, limit: usize) -> Vec<IpcFileHit> {
         let q = query.trim().to_lowercase();
         let q_bytes = q.as_bytes();
@@ -141,23 +274,27 @@ impl UsnIndex {
             return Vec::new();
         };
 
+        let matcher = QueryMatcher::new(q_bytes);
         let scan_cap = limit.saturating_mul(6).max(48);
-        let mut candidates: Vec<(i32, usize, u64)> = Vec::with_capacity(scan_cap);
-        let mut min_score = i32::MIN;
+        let mut heap: BinaryHeap<Reverse<(i32, usize, u32)>> =
+            BinaryHeap::with_capacity(scan_cap + 1);
 
         for (vol_idx, vol) in guard.iter().enumerate() {
-            for (&frn, node) in &vol.nodes {
-                if filter == 1 && node.is_dir {
+            for (slot_idx, &slot) in vol.slots.iter().enumerate() {
+                if !slot.alive {
                     continue;
                 }
-                if filter == 2 && !node.is_dir {
+                if filter == 1 && slot.is_dir {
                     continue;
                 }
-                let name_bytes = node.name.as_bytes();
-                if name_bytes.len() < q_len {
+                if filter == 2 && !slot.is_dir {
                     continue;
                 }
-                let Some(pos) = find_bytes_ascii_ci(name_bytes, q_bytes) else {
+                if (slot.name_len as usize) < q_len {
+                    continue;
+                }
+                let name_bytes = vol.slot_name_bytes(slot);
+                let Some(pos) = matcher.find(name_bytes) else {
                     continue;
                 };
                 let score = if pos == 0 && name_bytes.len() == q_len {
@@ -168,33 +305,39 @@ impl UsnIndex {
                     (650 - (pos as i32) * 3).max(400)
                 };
 
-                if candidates.len() < scan_cap {
-                    candidates.push((score, vol_idx, frn));
-                    if candidates.len() == scan_cap {
-                        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                        min_score = candidates[scan_cap - 1].0;
-                    }
-                } else if score > min_score {
-                    candidates[scan_cap - 1] = (score, vol_idx, frn);
-                    candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                    min_score = candidates[scan_cap - 1].0;
+                let entry = (score, vol_idx, slot_idx as u32);
+                if heap.len() < scan_cap {
+                    heap.push(Reverse(entry));
+                } else if let Some(&Reverse(min_entry)) = heap.peek()
+                    && score > min_entry.0
+                {
+                    heap.pop();
+                    heap.push(Reverse(entry));
                 }
             }
         }
 
-        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut candidates: Vec<(i32, usize, u32)> = Vec::with_capacity(heap.len());
+        while let Some(Reverse(item)) = heap.pop() {
+            candidates.push(item);
+        }
+        candidates.sort_unstable_by_key(|a| Reverse(a.0));
+
         let mut scored: Vec<(i32, IpcFileHit)> = candidates
             .into_iter()
             .take(limit.saturating_mul(2))
-            .filter_map(|(score, vol_idx, frn)| {
+            .filter_map(|(score, vol_idx, slot_idx)| {
                 let vol = guard.get(vol_idx)?;
-                let node = vol.nodes.get(&frn)?;
+                let &slot = vol.slots.get(slot_idx as usize)?;
+                if !slot.alive {
+                    return None;
+                }
                 Some((
                     score,
                     IpcFileHit {
-                        name: node.name.clone(),
-                        full_path: vol.full_path(frn),
-                        is_dir: node.is_dir,
+                        name: vol.slot_name(slot).to_string(),
+                        full_path: vol.full_path(slot.frn),
+                        is_dir: slot.is_dir,
                         mtime_sec: 0,
                     },
                 ))
@@ -241,21 +384,11 @@ impl UsnIndex {
                             parent_frn,
                             name,
                             is_dir,
-                        } => {
-                            vol.nodes.insert(
-                                frn,
-                                UsnNode {
-                                    parent_frn,
-                                    name,
-                                    is_dir,
-                                },
-                            );
-                        }
-                        UsnDelta::Delete { frn } => {
-                            vol.nodes.remove(&frn);
-                        }
+                        } => vol.upsert(frn, parent_frn, &name, is_dir),
+                        UsnDelta::Delete { frn } => vol.delete(frn),
                     }
                 }
+                vol.maybe_compact();
             }
         }
     }
@@ -362,7 +495,7 @@ fn build_volume_table(letter: char) -> Option<VolumeTable> {
         return None;
     }
 
-    let mut nodes: HashMap<u64, UsnNode> = HashMap::with_capacity(65_536);
+    let mut volume = VolumeTable::new(letter, journal.UsnJournalID, journal.NextUsn, 65_536);
     let mut enum_data = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
         LowUsn: 0,
@@ -396,24 +529,11 @@ fn build_volume_table(letter: char) -> Option<VolumeTable> {
             let frn = rec.FileReferenceNumber & FRN_MASK_48;
             let parent_frn = rec.ParentFileReferenceNumber & FRN_MASK_48;
             let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-            nodes.insert(
-                frn,
-                UsnNode {
-                    parent_frn,
-                    name,
-                    is_dir,
-                },
-            );
+            volume.upsert(frn, parent_frn, &name, is_dir);
         });
     }
 
-    Some(VolumeTable {
-        drive_letter: letter,
-        root_prefix: format!(r"{letter}:\"),
-        journal_id: journal.UsnJournalID,
-        next_usn: journal.NextUsn,
-        nodes,
-    })
+    Some(volume)
 }
 
 fn read_usn_changes(letter: char, journal_id: u64, start_usn: i64) -> Option<(i64, Vec<UsnDelta>)> {

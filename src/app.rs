@@ -9,14 +9,13 @@
 //! 3. UI STA 主线程专职处理双全局热键、零轮询剪贴板通知、60/120Hz 阻尼弹簧动画、IMM32 中文输入法与全屏免打扰。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
@@ -100,7 +99,7 @@ struct SearchRequest {
     generation: u64,
     mode: SearchMode,
     query: String,
-    frecency: HashMap<String, i32>,
+    now_ts: i64,
     recent_context: Option<ContextSuggestion>,
     rem_base_px: f32,
     rates: RateTable,
@@ -133,10 +132,18 @@ enum IoTask {
     RefreshRates {
         cache_path: PathBuf,
     },
+    RefreshUserAssets {
+        scripts_dir: PathBuf,
+        notes_path: PathBuf,
+    },
 }
 
 enum IoResult {
-    ClipboardSnapshot(Vec<ClipRecord>),
+    ClipboardSnapshot(Arc<[ClipRecord]>),
+    UserAssetsRefreshed {
+        scripts: Arc<[ScriptEntry]>,
+        recent_notes: Arc<[QuickNoteEntry]>,
+    },
     ScriptFinished {
         title: String,
         mode: ScriptMode,
@@ -151,10 +158,10 @@ enum IoResult {
 }
 
 struct SharedSearchData {
-    apps: RwLock<Vec<AppEntry>>,
-    scripts: RwLock<Vec<ScriptEntry>>,
-    clipboard: RwLock<Vec<ClipRecord>>,
-    recent_notes: RwLock<Vec<QuickNoteEntry>>,
+    apps: RwLock<Arc<[AppEntry]>>,
+    scripts: RwLock<Arc<[ScriptEntry]>>,
+    clipboard: RwLock<Arc<[ClipRecord]>>,
+    recent_notes: RwLock<Arc<[QuickNoteEntry]>>,
     offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
     online_translation: RwLock<Option<(String, String, String)>>,
     files: Arc<TieredFileSearch>,
@@ -273,15 +280,10 @@ impl AppContext {
             self.prev_hwnd = fg;
         }
 
-        // 呼出瞬间检查 config.toml 是否被外部编辑，若修改则零重启热重载，并刷新 scripts/
+        // 呼出瞬间检查 config.toml 是否被外部编辑，若修改则零重启热重载
         if let Some(updated) = self.config_store.reload_if_modified().cloned() {
             self.apply_config_hot_reload(&updated);
         }
-        let scanned_scripts = scan_scripts(&self.paths.scripts_dir());
-        if let Ok(mut guard) = self.shared.scripts.write() {
-            *guard = scanned_scripts;
-        }
-        self.refresh_recent_notes();
 
         self.kill_timer(TIMER_IDLE_TRIM);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
@@ -309,6 +311,12 @@ impl AppContext {
         self.sync_pill_idle_visibility();
         self.window_shown = true;
         show_and_focus(self.hwnd);
+
+        // 首帧上屏后异步刷新 scripts/ 与 Inbox.md 最近记录，确保热呼出主线程零磁盘扫描阻塞
+        let _ = self.io_tx.try_send(IoTask::RefreshUserAssets {
+            scripts_dir: self.paths.scripts_dir(),
+            notes_path: self.resolve_quick_note_path(),
+        });
 
         let elapsed_ms = self.clock.elapsed_ms(t_start, self.clock.now());
         #[cfg(debug_assertions)]
@@ -489,7 +497,6 @@ impl AppContext {
 
                 let now_ts = now_unix_secs();
                 let rem_base_px = self.config_store.get().rem_base_px;
-                let frecency = self.db.load_frecency_scores(&query, now_ts);
                 let recent_context = if mode == SearchMode::Global && query.trim().is_empty() {
                     self.recent_clipboard
                         .detect(now_ts, rem_base_px, &self.rates)
@@ -500,7 +507,7 @@ impl AppContext {
                     generation,
                     mode,
                     query,
-                    frecency,
+                    now_ts,
                     recent_context,
                     rem_base_px,
                     rates: self.rates.clone(),
@@ -808,32 +815,45 @@ impl AppContext {
                 user_args,
                 ..
             } => {
-                let entry = ScriptEntry {
-                    id: item_id.to_string(),
-                    keyword: title.clone(),
-                    title: title.clone(),
+                let entry = ScriptEntry::new(
+                    item_id.to_string(),
+                    title.clone(),
+                    title.clone(),
                     path,
                     ext,
                     mode,
                     accepts_args,
-                    require_confirm: false,
-                };
+                    false,
+                );
                 if mode == ScriptMode::Inline {
                     self.show_toast("正在执行脚本...");
                 }
-                let _ = self.io_tx.send(IoTask::RunScript { entry, user_args });
+                if self
+                    .io_tx
+                    .try_send(IoTask::RunScript { entry, user_args })
+                    .is_err()
+                {
+                    self.show_toast("后台任务繁忙，请稍后重试");
+                }
             }
             ItemAction::TriggerOnlineTranslate { text } => {
                 let cfg = self.config_store.get().clone();
-                let _ = self.io_tx.send(IoTask::TranslateOnline {
-                    query: text,
-                    mode: cfg.translate_mode,
-                    provider: cfg.translate_provider,
-                    api_url: cfg.translate_api_url,
-                    model: cfg.translate_model,
-                    manual: true,
-                });
-                self.show_toast("正在请求在线翻译...");
+                if self
+                    .io_tx
+                    .try_send(IoTask::TranslateOnline {
+                        query: text,
+                        mode: cfg.translate_mode,
+                        provider: cfg.translate_provider,
+                        api_url: cfg.translate_api_url,
+                        model: cfg.translate_model,
+                        manual: true,
+                    })
+                    .is_ok()
+                {
+                    self.show_toast("正在请求在线翻译...");
+                } else {
+                    self.show_toast("后台翻译队列繁忙，请稍后重试");
+                }
             }
             ItemAction::AppendNote(note) => {
                 let target = self.resolve_quick_note_path();
@@ -951,14 +971,14 @@ impl AppContext {
 
     fn refresh_recent_notes(&self) {
         let target = self.resolve_quick_note_path();
-        let notes = read_recent_notes(&target, 5);
+        let notes: Arc<[QuickNoteEntry]> = Arc::from(read_recent_notes(&target, 5));
         if let Ok(mut guard) = self.shared.recent_notes.write() {
             *guard = notes;
         }
     }
 
     fn refresh_clipboard_snapshot(&mut self) {
-        let items = self.db.query_clipboard_items("", 120);
+        let items: Arc<[ClipRecord]> = Arc::from(self.db.query_clipboard_items("", 120));
         if let Ok(mut guard) = self.shared.clipboard.write() {
             *guard = items;
         }
@@ -977,7 +997,7 @@ impl AppContext {
             self.recent_clipboard.record_text(t, now_unix_secs());
         }
         let cfg = self.config_store.get();
-        let _ = self.io_tx.send(IoTask::PersistClipboard {
+        let _ = self.io_tx.try_send(IoTask::PersistClipboard {
             payload,
             max_items: cfg.clipboard_max_items,
             max_days: cfg.clipboard_max_days,
@@ -1006,6 +1026,26 @@ impl AppContext {
                         *guard = items;
                     }
                     if self.state.is_visible() && self.state.search_mode == SearchMode::Clipboard {
+                        let effect = self.state.on_query_changed();
+                        self.apply_effect(effect);
+                    }
+                }
+                IoResult::UserAssetsRefreshed {
+                    scripts,
+                    recent_notes,
+                } => {
+                    if let Ok(mut guard) = self.shared.scripts.write() {
+                        *guard = scripts;
+                    }
+                    if let Ok(mut guard) = self.shared.recent_notes.write() {
+                        *guard = recent_notes;
+                    }
+                    if self.state.is_visible()
+                        && matches!(
+                            self.state.search_mode,
+                            SearchMode::Commands | SearchMode::QuickNote
+                        )
+                    {
                         let effect = self.state.on_query_changed();
                         self.apply_effect(effect);
                     }
@@ -1416,10 +1456,10 @@ pub fn run() -> ZephResult<()> {
         .unwrap_or_else(|| paths.default_inbox_file());
     let initial_notes = read_recent_notes(&initial_notes_path, 5);
     let shared = Arc::new(SharedSearchData {
-        apps: RwLock::new(Vec::new()),
-        scripts: RwLock::new(scan_scripts(&paths.scripts_dir())),
-        clipboard: RwLock::new(initial_clips),
-        recent_notes: RwLock::new(initial_notes),
+        apps: RwLock::new(Arc::from(Vec::new())),
+        scripts: RwLock::new(Arc::from(scan_scripts(&paths.scripts_dir()))),
+        clipboard: RwLock::new(Arc::from(initial_clips)),
+        recent_notes: RwLock::new(Arc::from(initial_notes)),
         offline_dict: RwLock::new(None),
         online_translation: RwLock::new(None),
         files: Arc::clone(&file_search),
@@ -1428,7 +1468,7 @@ pub fn run() -> ZephResult<()> {
 
     let (search_tx, worker_rx) = unbounded::<SearchRequest>();
     let (worker_tx, search_rx) = unbounded::<SearchResponse>();
-    let (io_tx, io_worker_rx) = unbounded::<IoTask>();
+    let (io_tx, io_worker_rx) = bounded::<IoTask>(32);
     let (io_worker_tx, io_rx) = unbounded::<IoResult>();
 
     let rates_path = paths.rates_cache_file();
@@ -1480,36 +1520,46 @@ pub fn run() -> ZephResult<()> {
         ctx._fullscreen_hook = FullscreenHook::install(hwnd);
     }
 
-    // 启动固定 Search Worker 线程（带队列积压跳过，仅处理最新搜索请求）
+    // 启动固定 Search Worker 线程（带队列积压跳过 + 零拷贝 Arc 快照 + 独立 WAL 读连接查 Frecency）
     let worker_hwnd_raw = hwnd.0 as isize;
     let worker_shared = Arc::clone(&shared);
+    let search_db_path = db_path.clone();
     thread::Builder::new()
         .name("zeph-search-worker".to_string())
         .spawn(move || {
+            let mut search_db = StorageDb::open(&search_db_path).ok();
             while let Ok(mut req) = worker_rx.recv() {
                 while let Ok(newer) = worker_rx.try_recv() {
                     req = newer;
                 }
-                let apps_snap = worker_shared
+                let req_gen = req.generation;
+                let is_cancelled =
+                    || worker_shared.latest_search_gen.load(Ordering::Acquire) != req_gen;
+                if is_cancelled() {
+                    continue;
+                }
+
+                // 仅递增 4 次原子引用计数（零 Vec/String 深拷贝）
+                let apps_snap: Arc<[AppEntry]> = worker_shared
                     .apps
                     .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let scripts_snap = worker_shared
+                    .map(|g| Arc::clone(&*g))
+                    .unwrap_or_else(|_| Arc::from(Vec::new()));
+                let scripts_snap: Arc<[ScriptEntry]> = worker_shared
                     .scripts
                     .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let clips_snap = worker_shared
+                    .map(|g| Arc::clone(&*g))
+                    .unwrap_or_else(|_| Arc::from(Vec::new()));
+                let clips_snap: Arc<[ClipRecord]> = worker_shared
                     .clipboard
                     .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let notes_snap = worker_shared
+                    .map(|g| Arc::clone(&*g))
+                    .unwrap_or_else(|_| Arc::from(Vec::new()));
+                let notes_snap: Arc<[QuickNoteEntry]> = worker_shared
                     .recent_notes
                     .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                    .map(|g| Arc::clone(&*g))
+                    .unwrap_or_else(|_| Arc::from(Vec::new()));
                 let dict_snap = worker_shared
                     .offline_dict
                     .read()
@@ -1524,12 +1574,17 @@ pub fn run() -> ZephResult<()> {
                     .as_ref()
                     .map(|(src, dst, label)| (src.as_str(), dst.as_str(), label.as_str()));
 
-                let req_gen = req.generation;
-                let is_cancelled =
-                    || worker_shared.latest_search_gen.load(Ordering::Acquire) != req_gen;
-                if is_cancelled() {
-                    continue;
+                if search_db.is_none() {
+                    search_db = StorageDb::open(&search_db_path).ok();
                 }
+                let frecency = if req.query.trim().is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    search_db
+                        .as_ref()
+                        .map(|db_conn| db_conn.load_frecency_scores(&req.query, req.now_ts))
+                        .unwrap_or_default()
+                };
 
                 let search_ctx = SearchContext {
                     apps: &apps_snap,
@@ -1540,7 +1595,7 @@ pub fn run() -> ZephResult<()> {
                     recent_context: req.recent_context.as_ref(),
                     offline_dict: dict_snap.as_ref(),
                     online_translation: online_pair,
-                    frecency: &req.frecency,
+                    frecency: &frecency,
                     rem_base_px: req.rem_base_px,
                     rates: &req.rates,
                     limit: 30,
@@ -1622,7 +1677,9 @@ pub fn run() -> ZephResult<()> {
                                 max_days,
                                 max_image_mb,
                             );
-                            IoResult::ClipboardSnapshot(db_conn.query_clipboard_items("", 120))
+                            IoResult::ClipboardSnapshot(Arc::from(
+                                db_conn.query_clipboard_items("", 120),
+                            ))
                         }
                         IoTask::RunScript { entry, user_args } => IoResult::ScriptFinished {
                             title: entry.title.clone(),
@@ -1650,6 +1707,13 @@ pub fn run() -> ZephResult<()> {
                                 Err(_) => continue,
                             }
                         }
+                        IoTask::RefreshUserAssets {
+                            scripts_dir,
+                            notes_path,
+                        } => IoResult::UserAssetsRefreshed {
+                            scripts: Arc::from(scan_scripts(&scripts_dir)),
+                            recent_notes: Arc::from(read_recent_notes(&notes_path, 5)),
+                        },
                     };
                     let _ = tx.send(out);
                     let target = HWND(io_hwnd_raw as *mut core::ffi::c_void);
@@ -1672,7 +1736,7 @@ pub fn run() -> ZephResult<()> {
             {
                 *guard = Some(Arc::new(dict));
             }
-            let scanned = scan_installed_apps();
+            let scanned: Arc<[AppEntry]> = Arc::from(scan_installed_apps());
             if let Ok(mut guard) = bg_shared.apps.write() {
                 *guard = scanned;
             }
@@ -1683,7 +1747,7 @@ pub fn run() -> ZephResult<()> {
         .map_err(|e| ZephError::Init(format!("创建后台索引线程失败: {e}")))?;
 
     // 静默派发一次实时汇率缓存刷新（无网时静默忽略并沿用本地缓存）
-    let _ = io_tx.send(IoTask::RefreshRates {
+    let _ = io_tx.try_send(IoTask::RefreshRates {
         cache_path: rates_path,
     });
 
@@ -1867,7 +1931,7 @@ unsafe extern "system" fn main_wnd_proc(
                         && ctx.state.search_mode == SearchMode::Translate
                     {
                         let cfg = ctx.config_store.get().clone();
-                        let _ = ctx.io_tx.send(IoTask::TranslateOnline {
+                        let _ = ctx.io_tx.try_send(IoTask::TranslateOnline {
                             query: q,
                             mode: cfg.translate_mode,
                             provider: cfg.translate_provider,

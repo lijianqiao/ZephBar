@@ -9,9 +9,11 @@
 //!    - `@zeph.confirm true | false`（高危操作二次确认开关）
 //! 3. 统一由 `platform/process.rs` 隐藏黑框并绑定 Job Object 超时执行，返回统一输出供 UI 展示或微胶囊提示。
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::core::fuzzy::extract_initials;
 use crate::error::ZephResult;
 use crate::platform::process::{ProcessOutput, run_hidden_process};
 
@@ -22,17 +24,54 @@ pub enum ScriptMode {
     Inline,
 }
 
-/// 单个被托管的自定义脚本条目
+/// 单个被托管的自定义脚本条目（预计算小写关键字/标题与拼音首字母，按键匹配时零堆分配）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptEntry {
     pub id: String,
     pub keyword: String,
+    pub keyword_lower: String,
+    pub keyword_initials: String,
     pub title: String,
+    pub title_lower: String,
+    pub title_initials: String,
     pub path: PathBuf,
     pub ext: String,
     pub mode: ScriptMode,
     pub accepts_args: bool,
     pub require_confirm: bool,
+}
+
+impl ScriptEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        keyword: String,
+        title: String,
+        path: PathBuf,
+        ext: String,
+        mode: ScriptMode,
+        accepts_args: bool,
+        require_confirm: bool,
+    ) -> Self {
+        let keyword_lower = keyword.to_lowercase();
+        let keyword_initials = extract_initials(&keyword);
+        let title_lower = title.to_lowercase();
+        let title_initials = extract_initials(&title);
+        Self {
+            id,
+            keyword,
+            keyword_lower,
+            keyword_initials,
+            title,
+            title_lower,
+            title_initials,
+            path,
+            ext,
+            mode,
+            accepts_args,
+            require_confirm,
+        }
+    }
 }
 
 /// 扫描 `scripts/` 目录并解析所有可执行脚本元数据
@@ -71,16 +110,16 @@ pub fn scan_scripts(scripts_dir: &Path) -> Vec<ScriptEntry> {
         };
         let meta = parse_script_metadata(stem, &header);
 
-        scripts.push(ScriptEntry {
-            id: format!("script:{}", path.to_string_lossy().to_lowercase()),
-            keyword: stem.to_string(),
-            title: meta.title,
+        scripts.push(ScriptEntry::new(
+            format!("script:{}", path.to_string_lossy().to_lowercase()),
+            stem.to_string(),
+            meta.title,
             path,
             ext,
-            mode: meta.mode,
-            accepts_args: meta.accepts_args,
-            require_confirm: meta.require_confirm,
-        });
+            meta.mode,
+            meta.accepts_args,
+            meta.require_confirm,
+        ));
     }
 
     scripts.sort_by(|a, b| a.keyword.cmp(&b.keyword));
@@ -208,11 +247,12 @@ pub fn execute_script(script: &ScriptEntry, user_arg: Option<&str>) -> ZephResul
 }
 
 fn read_head_text(path: &Path, max_bytes: usize) -> String {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(file) = File::open(path) else {
         return String::new();
     };
-    let slice = &bytes[..bytes.len().min(max_bytes)];
-    String::from_utf8_lossy(slice).into_owned()
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]
