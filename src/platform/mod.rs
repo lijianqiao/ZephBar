@@ -7,6 +7,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod converter;
 pub mod credential;
 pub mod everything_ipc;
 pub mod fullscreen;

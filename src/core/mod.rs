@@ -8,6 +8,7 @@ pub mod apps;
 pub mod calc;
 pub mod clipboard_mgr;
 pub mod commands;
+pub mod converter;
 pub mod devtools;
 pub mod files;
 pub mod fuzzy;

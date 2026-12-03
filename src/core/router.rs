@@ -15,6 +15,7 @@ use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
 use crate::core::commands::{
     build_port_lookup_items, build_web_fallback_item, query_slash_commands,
 };
+use crate::core::converter::{ConvertTarget, suggest_conversions};
 use crate::core::devtools::evaluate_timestamp_query;
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::{PreparedQuery, fuzzy_match_precomputed, fuzzy_match_score};
@@ -168,6 +169,12 @@ pub enum ItemAction {
     OcrClipboardImage {
         translate: bool,
     },
+    /// 后台执行离线格式转换（图片互转 / 图片↔PDF / 本机 Office & WPS 文档转 PDF）
+    ConvertFiles {
+        sources: Vec<PathBuf>,
+        target: ConvertTarget,
+        label: String,
+    },
 }
 
 /// 选中条目的二级动作（按 Tab / Ctrl+Enter 展开）
@@ -186,9 +193,17 @@ pub enum SubActionKind {
     TogglePinClipboard(i64),
     DeleteClipboard(i64),
     ClearUnpinnedClipboard,
-    ShowPreview { title: String, text: String },
+    ShowPreview {
+        title: String,
+        text: String,
+    },
     PrefillInput(String),
     DeleteCustomCommand(String),
+    ConvertFile {
+        source: PathBuf,
+        target: ConvertTarget,
+        label: String,
+    },
 }
 
 /// 统一呈现在灵动岛候选列表中的搜索结果
@@ -650,7 +665,29 @@ fn build_recent_context_items(
                 sub_actions: Vec::new(),
             },
         ],
-        ContextSuggestion::RecentFiles(_) => Vec::new(),
+        ContextSuggestion::RecentFiles(files) => {
+            let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            suggest_conversions(&paths)
+                .into_iter()
+                .take(4)
+                .enumerate()
+                .map(|(idx, sug)| SearchItem {
+                    id: format!("ctx:conv:{idx}"),
+                    title: sug.title.clone(),
+                    subtitle: format!("检测到 10 秒内复制的文件 · {}", sug.subtitle),
+                    tag: "转换".to_string(),
+                    score: 3050 - idx as i32 * 10,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::ConvertFiles {
+                        sources: sug.sources,
+                        target: sug.target,
+                        label: sug.title,
+                    },
+                    sub_actions: Vec::new(),
+                })
+                .collect()
+        }
     }
 }
 
@@ -984,6 +1021,19 @@ fn query_file_items_cancellable(
                 },
             ];
             if !m.is_dir {
+                for sug in suggest_conversions(std::slice::from_ref(&pb))
+                    .into_iter()
+                    .take(2)
+                {
+                    sub_actions.push(SubActionItem {
+                        label: sug.target.short_label().to_string(),
+                        action: SubActionKind::ConvertFile {
+                            source: pb.clone(),
+                            target: sug.target,
+                            label: sug.title,
+                        },
+                    });
+                }
                 sub_actions.push(SubActionItem {
                     label: "管理员运行".to_string(),
                     action: SubActionKind::RunAsAdmin(pb.clone()),

@@ -53,11 +53,19 @@ Press `Alt + Space` anywhere on Windows to expand a translucent Liquid Glass Dyn
   - Handles standard expressions, trailing `=` / `＝`, fullwidth operators (`＋ － × ÷ （ ）`), radix literals (`0xff + 1`), multi-base output in Calc mode, unit conversions (`1024 mb to gb`, `100 px to rem`), and cached currency exchange rates (`72 usd to cny`).
 - **Dual-Mode Offline & Online Translation**
   - **Offline Dictionary**: external `mmap` `ZDCT` dictionary for 0 ms word lookup.
-  - **Dual-Track Online Translation**: works out-of-the-box via free public translation (MyMemory) with zero key required, or automatically switches to your custom OpenAI-compatible LLM / DeepL endpoint (API keys stored exclusively in **Windows Credential Manager**, never in plaintext files).
-- **Privacy-First Clipboard History & Quick Note**
+  - **Dual-Track Online Translation & Screenshot OCR Translation**: works out-of-the-box via free public translation (MyMemory) with zero key required, or automatically switches to your custom OpenAI-compatible LLM / DeepL endpoint (API keys stored exclusively in **Windows Credential Manager**). Powered by Windows' built-in **`Windows.Media.Ocr`**, paste any screenshot (`Ctrl + V`) or invoke within 10s of screenshotting to extract text (`/ocr`) and translate offline-to-online instantly.
+- **Slash Command Dropdown (`/`) & Custom Shortcuts**
+  - Type `/` to open a searchable command menu with clear names and descriptions, plus `/add` to bind your own custom `/` commands (websites, `{q}` search templates with automatic root-homepage fallback, or local folders/apps) and automatic web search fallback when no local file matches.
+- **3-Tab Settings Center & Click-to-Record Hotkeys**
+  - Click the top-right gear icon in the search bar (or press `Ctrl + ,`) to manage **General**, **Shortcuts & Commands** (click any hotkey row to record a new shortcut live with conflict rollback), and **Engines & Services**.
+- **Privacy-First Clipboard History & Plain-Text Quick Note**
   - Zero-polling `WM_CLIPBOARDUPDATE` listener supporting text, hex colors (with live color swatches), file paths, and WIC-compressed image thumbnails.
   - Automatically skips password managers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `Clipboard Viewer Ignore`) and configurable app blacklists.
-  - **Quick Note**: press `n ` or pick the Quick Note pill to append timestamped thoughts straight to `Inbox.md` (or your Obsidian vault).
+  - **Quick Note**: press `n ` or pick the Quick Note pill to append timestamped thoughts straight to `Inbox.txt` (opens instantly in Notepad; seamlessly supports `.md` if pointed to an Obsidian vault or switched in Settings).
+- **Native Offline Format Converter (`/conv`)**
+  - Copy images, PDFs, or Office documents in Explorer and press your hotkey (or `/conv`, or `Tab` on any searched file): convert `PNG ↔ JPG ↔ BMP ↔ ICO`, merge single/multiple images into a pure-Rust PDF, export PDF pages to 2× PNG/JPG via native **`Windows.Data.Pdf`**, or silently export `Word / Excel / PPT → PDF` (and `PDF → Word`) via your locally installed Microsoft Office / WPS — never overwriting original files.
+- **System Controls, Dynamic Island Timer & Dev Toolkit**
+  - Built-in `/lock`, `/sleep`, `/mute`, `/ip`, `/hosts`, `/env`, `/trash`, `/shutdown`, `/restart` (high-risk actions require confirmation); `/timer 15m Tea` Dynamic Island countdown alerts; `/w` instant open-window switcher; `/port 8080` (or `:8080`) port-owner lookup & kill; plus timestamp conversion (`now` / 10- or 13-digit epochs), `/uuid`, `/pwd`, `/json`, Base64, and URL codecs.
 - **Hidden Custom Script Runner**
   - Drop `.ps1`, `.bat`, `.cmd`, `.py`, or `.exe` files into `scripts/` — runs without flashing console windows (`CREATE_NO_WINDOW`), supports UTF-8 with automatic GBK/CP936 fallback, Job Object timeout cleanup, and inline output preview.
 - **Fullscreen Do-Not-Disturb**
@@ -86,19 +94,18 @@ Get-FileHash .\ZephBar-v0.1.0-windows-x64-setup.exe -Algorithm SHA256
 
 | Shortcut / Prefix | Action |
 | :--- | :--- |
-| `Alt + Space` | Toggle ZephBar on the monitor under your cursor |
-| `Ctrl + Shift + V` | Open Clipboard History directly |
+| `Alt + Space` | Toggle ZephBar on the monitor under your cursor *(customizable in Settings)* |
+| `Ctrl + Shift + V` | Open Clipboard History directly *(customizable in Settings)* |
+| `Ctrl + ,` / Top-Right Gear | Open the 3-Tab Settings Center (General / Shortcuts & Commands / Engines) |
 | `Ctrl + 1` ~ `Ctrl + 5` | Switch Mode Bar tabs: **Search · Calc · Translate · Commands · Quick Note** |
-| `←` / `→` (empty input) | Cycle through the 5 Mode Bar tabs |
+| `Ctrl + C / X / V` | Copy / cut / paste text — or paste a screenshot (`Ctrl + V`) to OCR & translate |
+| `←` / `→` (empty input) | Cycle through the 5 Mode Bar tabs (or switch Settings tabs) |
 | `↑` / `↓` / `PgUp` / `PgDn` / Scroll Wheel | Navigate & scroll results (up to 30 candidates) |
-| `Tab` / `Ctrl + Enter` | Open secondary actions (Reveal in Explorer, Copy Path, Run as Admin, Pin/Preview) |
-| `Esc` | Layered exit (Sub-menu / Preview / Settings → Main Bar → Hide) |
-| `f <query>` / `dir <query>` | Search files only / folders only |
-| `calc <expr>` | Force calculator mode (shows Hex / Bin / Oct cards for integers) |
-| `tr <text>` / `fy <text>` | Translate word or sentence (offline + 300ms debounced online) |
-| `> <cmd>` / `cmd <cmd>` | Run built-in commands (`settings`, `reindex`, `inbox`, `config`) or custom scripts |
-| `cc <query>` | Filter clipboard history |
-| `n <thought>` | Append timestamped note to `Inbox.md` |
+| `Tab` / `Ctrl + Enter` | Open secondary actions (Reveal, Copy Path, Convert Format, Run as Admin, Pin/Preview) or autocomplete `/` commands |
+| `Esc` | Layered exit (Cancel Confirm / Sub-menu / Preview / Settings → Main Bar → Hide) |
+| `/` | Open interactive Slash Command dropdown (`/f`, `/dir`, `/tr`, `/ocr`, `/conv`, `/timer`, `/w`, `/port`, `/ts`, `/uuid`, `/pwd`, `/json`, `/add`, `/lock`, `/ip`, etc.) |
+| `/add <cmd> [title] <url\|path>` | Add a custom `/` command (e.g. `/add bing Bing https://www.bing.com/search?q={q}`) |
+| `f ` / `dir ` / `calc ` / `tr ` / `cc ` / `n ` | Classic fast prefixes (fully preserved alongside `/` commands) |
 
 ---
 
@@ -124,7 +131,7 @@ ZephBar separates cloud-sync-friendly text assets from high-churn local caches:
 | Type | Standard Path | Contents |
 | :--- | :--- | :--- |
 | **Bootstrap Pointer** | `%APPDATA%\ZephBar\bootstrap.toml` | Custom directory redirection pointers |
-| **User Data (Sync-Friendly)** | `%APPDATA%\ZephBar\` | `config.toml`, `scripts/`, `Inbox.md` |
+| **User Data (Sync-Friendly)** | `%APPDATA%\ZephBar\` | `config.toml`, `scripts/`, `Inbox.txt` *(or `Inbox.md`)* |
 | **Local Cache & Index** | `%LOCALAPPDATA%\ZephBar\` | `index/file_index.zidx`, `clipboard/history.db`, `clipboard/images/`, `dict/en_zh.zdict`, `logs/zephbar.log` |
 
 - Both directories can be safely migrated in **Settings** (`settings` → Migrate Directory) without deleting old files.

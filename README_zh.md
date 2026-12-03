@@ -53,11 +53,20 @@
   - 兼容 `1+1=`、中文全角运算符 `（12＋8）×3＝`、进制字面量 `0xff + 1`；「计算」模式下整数结果自动展开十六进制 / 二进制 / 八进制卡片；内置单位换算（`1024 mb to gb`、`100 px to rem`）与离线缓存汇率换算（`72 usd to cny`）。
 - **离线词典 + 双轨在线翻译**
   - **离线词典**：外置 `mmap` 压缩 `ZDCT` 词库，单词 0 ms 离线秒出音标与释义。
-  - **双轨在线翻译**：默认 `auto` 模式下，未配置 API Key 自动走免 Key 免费公共翻译接口（MyMemory）；导入 API Key 后自动切换至云端大模型（OpenAI 兼容 / DeepL），密钥加密存放在 **Windows 凭据管理器**，绝不明文落盘。
-- **隐私优先剪贴板历史与闪念速记**
+  - **双轨在线翻译 + 截图粘贴翻译**：默认 `auto` 模式下，未配置 API Key 自动走免 Key 免费公共翻译接口（MyMemory）；导入 API Key 后自动切换至云端大模型（OpenAI 兼容 / DeepL），密钥加密存放在 **Windows 凭据管理器**。内置调用 Windows 原生 **`Windows.Media.Ocr`**，支持 `Ctrl + V` 直接粘贴截图翻译、截图后 10 秒内呼出自动推荐识图翻译，以及 `/ocr` 纯离线取字。
+- **`/` 斜杠指令下拉菜单与自定义快捷指令**
+  - 输入 `/` 即刻展开带名称与中文说明的指令下拉菜单，支持拼音/关键词过滤与 `Tab` 补全。
+  - 支持通过 `/add 指令名 [名称] 网址或路径` 或配置页自由添加自定义 `/` 指令（网址含 `{q}` 时空参打开首页、带参自动编码搜索），并在全局搜索无本地结果时提供默认网页搜索兜底。
+- **三分栏配置中心与热键点击录制**
+  - 点击呼出界面右上角齿轮按钮（或按 `Ctrl + ,`）直达 **「常规 · 快捷键与指令 · 引擎与服务」** 三分栏配置页，支持直接按键盘录制修改全局热键（冲突自动保留原热键）。
+- **隐私优先剪贴板历史与纯文本闪念速记**
   - 零轮询 `WM_CLIPBOARDUPDATE` 监听，支持纯文本、颜色色值（渲染真实色块）、文件路径与原生 WIC 缩放图片缩略图。
   - 严格遵守密码管理器敏感标记（`ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory`、`Clipboard Viewer Ignore`）与排除进程黑名单，命中自动静默丢弃。
-  - **闪念速记**：切到「速记」或输入 `n `，回车附带时间戳直接追加写入 `Inbox.md`（可指向 Obsidian 等任意 Markdown 文件）。
+  - **闪念速记**：默认纯文本 `Inbox.txt`（任何 Windows 记事本双击秒开），配置页可一键切换或自定义 `.md` 路径兼容 Obsidian 等 Markdown 工具。
+- **原生离线格式转换器（`/conv`）**
+  - 在文件夹中复制图片、PDF 或 Office 文档后呼出 ZephBar（或输入 `/conv`、或对搜索到的文件按 `Tab`）：基于系统 WIC、纯 Rust PDF 封装与 **`Windows.Data.Pdf`** 实现 `PNG ↔ JPG ↔ BMP ↔ ICO` 互转、多图合并 PDF、PDF 2× 高清逐页导出图片；并后台无窗口调用本机已安装的 Microsoft Office / WPS 静默完成 `Word / Excel / PPT → PDF` 及 `PDF → Word (.docx)`，输出自动递增编号绝不覆盖原文件。
+- **系统快捷控制、灵动岛倒计时与开发工具箱**
+  - 内置 `/lock` 锁屏、`/sleep` 睡眠、`/mute` 静音、`/ip` 本机 IPv4、`/hosts`、`/env` 以及带二次确认的 `/trash`、`/shutdown`、`/restart`；`/timer 15m 泡茶` 灵动岛微胶囊倒计时提醒；`/w` 窗口快速切换；`/port 8080`（或 `:8080`）毫秒级端口查杀；以及时间戳互转（`now` / 10·13 位时间戳）、`/uuid`、`/pwd`、`/json`、Base64 / URL 编解码。
 - **无黑框自定义脚本引擎**
   - 放入 `scripts/` 目录的 `.ps1`、`.bat`、`.cmd`、`.py`、`.exe` 自动注册为搜索指令；全程 `CREATE_NO_WINDOW` 无黑框、UTF-8/GBK 自动解码防中文乱码、Windows Job Object 超时回收防僵尸进程，支持内嵌面板预览输出。
 - **全屏游戏 / 视频免打扰**
@@ -86,19 +95,18 @@ Get-FileHash .\ZephBar-v0.1.0-windows-x64-setup.exe -Algorithm SHA256
 
 | 快捷键 / 前缀 | 功能说明 |
 | :--- | :--- |
-| `Alt + Space` | 在当前鼠标所在显示器顶部居中呼出 / 隐藏 ZephBar |
-| `Ctrl + Shift + V` | 一键直达剪贴板历史流 |
+| `Alt + Space` | 在当前鼠标所在显示器顶部居中呼出 / 隐藏 ZephBar *（可在配置页按键录制修改）* |
+| `Ctrl + Shift + V` | 一键直达剪贴板历史流 *（可在配置页按键录制修改）* |
+| `Ctrl + ,` / 右上角齿轮 | 打开三分栏配置中心（常规 · 快捷键与指令 · 引擎与服务） |
 | `Ctrl + 1` ~ `Ctrl + 5` | 一键切换顶部 5 枚模式胶囊：**搜索 · 计算 · 翻译 · 指令 · 速记** |
-| `←` / `→`（输入框为空时） | 左右轮换切换顶部 5 枚模式胶囊 |
+| `Ctrl + C / X / V` | 复制 / 剪切 / 粘贴文本，或在剪贴板为截图时直接 `Ctrl + V` 触发 OCR 识图翻译 |
+| `←` / `→`（空输入 / 配置页） | 轮换切换顶部模式胶囊或配置中心分栏 |
 | `↑` / `↓` / `PgUp` / `PgDn` / 鼠标滚轮 | 上下选择与滚动浏览候选列表（最多展示 30 条） |
-| `Tab` / `Ctrl + Enter` | 展开二级动作菜单（定位文件夹、复制路径、管理员运行、置顶、全文预览） |
-| `Esc` | 分级返回（二级动作 / 预览 / 设置 → 主搜索条 → 隐藏窗口） |
-| `f 关键词` / `dir 关键词` | 仅搜索文件 / 仅搜索文件夹 |
-| `calc 表达式` | 进入独立计算模式（整数自动展开 Hex / Bin / Oct） |
-| `tr 文本` / `fy 文本` | 词典查词或 300 ms 防抖中英长句互译 |
-| `> 指令` / `cmd 指令` | 搜索执行内置指令（`settings`、`reindex`、`inbox`、`config`）与自定义脚本 |
-| `cc 关键词` | 模糊过滤剪贴板历史 |
-| `n 闪念内容` | 附带时间戳快速追加至 `Inbox.md` |
+| `Tab` / `Ctrl + Enter` | 展开二级动作菜单（定位、复制路径、格式转换、管理员运行、置顶、预览）或补全 `/` 指令 |
+| `Esc` | 分级返回（取消确认 / 二级菜单 / 预览 / 配置中心 → 主搜索条 → 隐藏窗口） |
+| `/` | 打开交互式斜杠指令下拉菜单（`/f`、`/dir`、`/tr`、`/ocr`、`/conv`、`/timer`、`/w`、`/port`、`/ts`、`/uuid`、`/pwd`、`/json`、`/add`、`/lock`、`/ip` 等） |
+| `/add 指令名 [名称] 网址或路径` | 快速新增自定义 `/` 指令（例如 `/add bing 必应 https://www.bing.com/search?q={q}`） |
+| `f ` / `dir ` / `calc ` / `tr ` / `cc ` / `n ` | 保留全部老前缀快捷写法，与 `/` 指令体系完全兼容 |
 
 ---
 
@@ -124,7 +132,7 @@ ZephBar 将轻体量纯文本资产与高频大体积缓存严格分离，方便
 | 目录类型 | 标准默认路径 | 存放内容 |
 | :--- | :--- | :--- |
 | **引导指针** | `%APPDATA%\ZephBar\bootstrap.toml` | 自定义目录重定向路径指针 |
-| **用户数据（适合云同步）** | `%APPDATA%\ZephBar\` | `config.toml`、`scripts/`、`Inbox.md` |
+| **用户数据（适合云同步）** | `%APPDATA%\ZephBar\` | `config.toml`、`scripts/`、`Inbox.txt` *（可切回 `Inbox.md`）* |
 | **本地缓存与索引（留本地盘）** | `%LOCALAPPDATA%\ZephBar\` | `index/file_index.zidx`、`clipboard/history.db`、`clipboard/images/`、`dict/en_zh.zdict`、`logs/zephbar.log` |
 
 - 两类目录均可在原生设置中心（输入 `settings` 回车）一键安全迁移至 D 盘或网盘，迁移过程校验完整性且保留旧目录防误删。

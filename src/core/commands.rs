@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use windows::Win32::Foundation::HWND;
 
+use crate::core::converter::suggest_conversions;
 use crate::core::devtools::{
     base64_decode, base64_encode, evaluate_timestamp_query, format_json_pretty_and_compact,
     format_remaining_secs, format_uuid_v4, generate_strong_password, parse_timer_args,
@@ -22,7 +23,7 @@ use crate::core::router::{
     SystemCommandKind,
 };
 use crate::core::scripts::ScriptMode;
-use crate::platform::clipboard::get_clipboard_text;
+use crate::platform::clipboard::{get_clipboard_files, get_clipboard_text};
 use crate::platform::system_ops::{
     enumerate_switchable_windows, fill_os_random, find_port_owners, query_local_ipv4_addresses,
 };
@@ -271,6 +272,14 @@ const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashSpec] = &[
         description: "离线识别剪贴板截图文字并复制（输入 /ocr tr 识别并翻译）",
         keywords: "ocr shitu quzi jietu 截图 取字 识图 文字识别",
         tag: "识图",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "conv",
+        title: "离线格式转换器",
+        description: "读取刚复制的图片/PDF/Office 文件，互转 PNG/JPG/ICO/PDF（原目录输出）",
+        keywords: "conv convert zhuanhuan geshi pdf jpg png word 转换 格式",
+        tag: "转换",
         kind: BuiltinSlashKind::PrefillArg,
     },
     BuiltinSlashSpec {
@@ -656,6 +665,7 @@ pub fn query_slash_commands(raw_query: &str, ctx: &SearchContext<'_>) -> Vec<Sea
         && matches!(
             lower_tok.as_str(),
             "ocr"
+                | "conv"
                 | "uuid"
                 | "pwd"
                 | "json"
@@ -916,6 +926,7 @@ fn dispatch_slash_with_args(
             items.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
             return items;
         }
+        "conv" => return build_convert_items(arg),
         "timer" => return build_timer_items(arg, ctx.active_timers),
         "w" => return build_window_switch_items(arg, ctx.own_hwnd_raw, ctx.limit),
         "port" => {
@@ -1515,6 +1526,53 @@ fn build_codec_items(cmd: &str, arg: &str) -> Vec<SearchItem> {
             sub_actions: Vec::new(),
         }],
     }
+}
+
+fn build_convert_items(arg: &str) -> Vec<SearchItem> {
+    let trimmed = arg.trim().trim_matches('"');
+    let paths: Vec<PathBuf> = if !trimmed.is_empty() {
+        vec![PathBuf::from(trimmed)]
+    } else if let Some(files) = get_clipboard_files() {
+        files.into_iter().map(PathBuf::from).collect()
+    } else {
+        Vec::new()
+    };
+
+    let suggestions = suggest_conversions(&paths);
+    if suggestions.is_empty() {
+        return vec![SearchItem {
+            id: "conv:hint".to_string(),
+            title: "请先在文件夹中 Ctrl+C 复制图片、PDF 或 Office 文档".to_string(),
+            subtitle: "支持图片互转 / 多图合并 PDF / PDF 导出图片 / Word·Excel·PPT 转 PDF"
+                .to_string(),
+            tag: "转换".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput("/conv ".to_string()),
+            sub_actions: Vec::new(),
+        }];
+    }
+
+    suggestions
+        .into_iter()
+        .enumerate()
+        .map(|(idx, sug)| SearchItem {
+            id: format!("conv:{idx}"),
+            title: sug.title.clone(),
+            subtitle: sug.subtitle,
+            tag: "转换".to_string(),
+            score: 4000 - idx as i32 * 10,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::ConvertFiles {
+                sources: sug.sources,
+                target: sug.target,
+                label: sug.title,
+            },
+            sub_actions: Vec::new(),
+        })
+        .collect()
 }
 
 fn build_ip_items() -> Vec<SearchItem> {

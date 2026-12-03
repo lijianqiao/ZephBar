@@ -37,6 +37,7 @@ use crate::core::calc::RateTable;
 use crate::core::clipboard_mgr::{
     ContextSuggestion, RecentClipboardContext, persist_clipboard_payload,
 };
+use crate::core::converter::ConvertTarget;
 use crate::core::devtools::format_remaining_secs;
 use crate::core::files::TieredFileSearch;
 use crate::core::quick_note::{QuickNoteEntry, append_quick_note, read_recent_notes};
@@ -54,6 +55,7 @@ use crate::platform::clipboard::{
     ClipboardListener, ClipboardPayload, capture_clipboard_payload, get_clipboard_text,
     paste_text_to_previous_window, read_clipboard_image_source, set_clipboard_text,
 };
+use crate::platform::converter::{ConvertOutcome, execute_conversion};
 use crate::platform::credential::{
     delete_translate_api_key, load_translate_api_key, save_translate_api_key,
 };
@@ -169,6 +171,10 @@ enum IoTask {
         api_url: String,
         model: String,
     },
+    ConvertFiles {
+        sources: Vec<PathBuf>,
+        target: ConvertTarget,
+    },
 }
 
 enum IoResult {
@@ -190,6 +196,9 @@ enum IoResult {
     OcrFinished {
         translate: bool,
         result: ZephResult<(String, Option<OnlineTranslation>)>,
+    },
+    ConvertFinished {
+        result: ZephResult<ConvertOutcome>,
     },
     RatesUpdated(RateTable),
 }
@@ -1180,6 +1189,13 @@ impl AppContext {
             ItemAction::OcrClipboardImage { translate } => {
                 self.dispatch_clipboard_ocr(translate);
             }
+            ItemAction::ConvertFiles {
+                sources,
+                target,
+                label,
+            } => {
+                self.dispatch_file_conversion(sources, target, &label);
+            }
             ItemAction::SwitchMode { .. } | ItemAction::PrefillInput(_) => {}
         }
     }
@@ -1259,6 +1275,13 @@ impl AppContext {
                         self.apply_effect(effect);
                     }
                 }
+            }
+            SubActionKind::ConvertFile {
+                source,
+                target,
+                label,
+            } => {
+                self.dispatch_file_conversion(vec![source], target, &label);
             }
             SubActionKind::PrefillInput(_) => {}
         }
@@ -1369,6 +1392,23 @@ impl AppContext {
         if self.state.is_visible() && self.state.search_mode == SearchMode::Clipboard {
             let effect = self.state.on_query_changed();
             self.apply_effect(effect);
+        }
+    }
+
+    fn dispatch_file_conversion(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target: ConvertTarget,
+        label: &str,
+    ) {
+        if self
+            .io_tx
+            .try_send(IoTask::ConvertFiles { sources, target })
+            .is_ok()
+        {
+            self.show_toast(&format!("正在转换：{label}..."));
+        } else {
+            self.show_toast("后台任务队列繁忙，请稍后重试");
         }
     }
 
@@ -1574,6 +1614,15 @@ impl AppContext {
                     }
                     Err(err) => {
                         self.show_toast(&format!("{err}"));
+                    }
+                },
+                IoResult::ConvertFinished { result } => match result {
+                    Ok(outcome) => {
+                        self.show_toast_for(&outcome.summary, 3000);
+                        let _ = reveal_in_explorer(&outcome.output_path);
+                    }
+                    Err(err) => {
+                        self.show_toast_for(&format!("{err}"), 3500);
                     }
                 },
                 IoResult::RatesUpdated(table) => {
@@ -2340,6 +2389,9 @@ pub fn run() -> ZephResult<()> {
                                 result: res,
                             }
                         }
+                        IoTask::ConvertFiles { sources, target } => IoResult::ConvertFinished {
+                            result: execute_conversion(&sources, target),
+                        },
                     };
                     let _ = tx.send(out);
                     let target = HWND(io_hwnd_raw as *mut core::ffi::c_void);

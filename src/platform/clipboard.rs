@@ -189,6 +189,17 @@ pub fn get_clipboard_text() -> Option<String> {
     unsafe { read_unicode_text_locked() }
 }
 
+/// 读取当前剪贴板中的文件列表（`CF_HDROP`，供 `/conv` 离线格式转换器使用）
+pub fn get_clipboard_files() -> Option<Vec<String>> {
+    // SAFETY: IsClipboardFormatAvailable 为无副作用只读系统查询。
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP_ID) }.is_err() {
+        return None;
+    }
+    let _guard = ClipboardOpenGuard::open(None).ok()?;
+    // SAFETY: 当前持有 ClipboardOpenGuard，剪贴板锁处于有效打开状态。
+    unsafe { read_hdrop_files_locked() }
+}
+
 /// 读取当前剪贴板中的截图位图（`CF_BITMAP`）或单个复制的图片文件路径（供截图翻译与 `/ocr` 使用）
 pub fn read_clipboard_image_source() -> Option<OcrImageSource> {
     let _guard = ClipboardOpenGuard::open(None).ok()?;

@@ -2,7 +2,7 @@
 ; 用法：iscc /DAppVersion=0.1.0 /DSourceExe=..\target\release\ZephBar.exe installer\ZephBar.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef SourceExe
