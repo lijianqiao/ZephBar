@@ -405,7 +405,7 @@ pub fn supplement_file_results(
     let (filter, file_limit) = match mode {
         SearchMode::Files => (FileFilter::FilesOnly, ctx.limit),
         SearchMode::Dirs => (FileFilter::DirsOnly, ctx.limit),
-        SearchMode::Global => (FileFilter::All, 8),
+        SearchMode::Global => (FileFilter::All, ctx.limit.min(24)),
         _ => return None,
     };
 

@@ -910,17 +910,19 @@ impl LiquidGlassRenderer {
         let sel_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
         let sel_border = unsafe { create_solid_brush(dc, self.theme.selection_border)? };
 
-        for (idx, (row, item)) in layout
+        let (start_idx, visible_items) = state.visible_results_window();
+        for (vis_idx, (row, item)) in layout
             .row_rects
             .iter()
-            .zip(state.results.iter())
+            .zip(visible_items.iter())
             .enumerate()
         {
             if row.bottom > cap.bottom - 4.0 {
                 break;
             }
 
-            if idx == state.selected_index {
+            let abs_idx = start_idx + vis_idx;
+            if abs_idx == state.selected_index {
                 let rr = to_rounded_rect(*row, 12.0);
                 unsafe {
                     dc.FillRoundedRectangle(&rr, &sel_fill);
@@ -981,6 +983,24 @@ impl LiquidGlassRenderer {
                     &self.fmt_tag,
                     &secondary_brush,
                     RectF::from_xywh(row.right - 94.0, row.top + 14.0, 80.0, 20.0),
+                )?;
+            }
+        }
+
+        // 结果多于单屏可视行数时，在右侧边缘绘制 3px 极简半透明滚动指示条
+        if state.results.len() > visible_items.len()
+            && let (Some(first_row), Some(last_row)) =
+                (layout.row_rects.first(), layout.row_rects.last())
+        {
+            unsafe {
+                draw_scrollbar_thumb(
+                    dc,
+                    cap.right - 6.5,
+                    first_row.top + 4.0,
+                    last_row.bottom.min(cap.bottom - 8.0) - 4.0,
+                    state.results.len(),
+                    visible_items.len(),
+                    start_idx,
                 )?;
             }
         }
@@ -1281,6 +1301,22 @@ impl LiquidGlassRenderer {
             }
         }
 
+        if state.settings.rows.len() > visible_rows.len()
+            && let (Some(first_row), Some(last_row)) = (rects.first(), rects.last())
+        {
+            unsafe {
+                draw_scrollbar_thumb(
+                    dc,
+                    cap.right - 6.5,
+                    first_row.top + 4.0,
+                    last_row.bottom - 4.0,
+                    state.settings.rows.len(),
+                    visible_rows.len(),
+                    start_idx,
+                )?;
+            }
+        }
+
         let footer = RectF::new(
             cap.left + 20.0,
             cap.bottom - 26.0,
@@ -1300,6 +1336,34 @@ impl LiquidGlassRenderer {
 
         Ok(())
     }
+}
+
+/// 在列表右侧边缘绘制 3px 极简液态玻璃滚动滑块（纯视觉进度指示，零多余文字）
+unsafe fn draw_scrollbar_thumb(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    track_top: f32,
+    track_bottom: f32,
+    total_items: usize,
+    visible_items: usize,
+    scroll_offset: usize,
+) -> ZephResult<()> {
+    let track_h = track_bottom - track_top;
+    if track_h < 24.0 || total_items <= visible_items || visible_items == 0 {
+        return Ok(());
+    }
+    let ratio = (visible_items as f32 / total_items as f32).clamp(0.14, 1.0);
+    let thumb_h = (track_h * ratio).max(22.0).min(track_h);
+    let max_offset = (total_items - visible_items).max(1) as f32;
+    let progress = (scroll_offset as f32 / max_offset).clamp(0.0, 1.0);
+    let thumb_y = track_top + (track_h - thumb_h) * progress;
+
+    let thumb_brush = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(20, 28, 42, 0.22))? };
+    let rect = RectF::from_xywh(x, thumb_y, 3.0, thumb_h);
+    unsafe {
+        dc.FillRoundedRectangle(&to_rounded_rect(rect, 1.5), &thumb_brush);
+    }
+    Ok(())
 }
 
 /// 渲染独立跨进程穿透的顶部微胶囊提示窗（使用 `ID2D1DCRenderTarget + UpdateLayeredWindow`）

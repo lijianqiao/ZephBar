@@ -19,7 +19,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -27,7 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
     TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
     WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER,
 };
 
 use crate::core::apps::{AppEntry, launch_app, open_path, reveal_in_explorer, scan_installed_apps};
@@ -1173,9 +1174,11 @@ impl AppContext {
                     return;
                 }
             }
-            for (idx, row) in layout.row_rects.iter().enumerate() {
-                if row.contains(lx, ly) && idx < self.state.results.len() {
-                    self.state.selected_index = idx;
+            let (start_idx, vis_items) = self.state.visible_results_window();
+            let vis_len = vis_items.len();
+            for (vis_idx, row) in layout.row_rects.iter().enumerate() {
+                if row.contains(lx, ly) && vis_idx < vis_len {
+                    self.state.selected_index = start_idx + vis_idx;
                     let effect = self.state.on_key_enter();
                     self.apply_effect(effect);
                     return;
@@ -1225,6 +1228,8 @@ impl AppContext {
             }
             x if x == VK_UP.0 => self.state.on_key_up(),
             x if x == VK_DOWN.0 => self.state.on_key_down(),
+            x if x == VK_PRIOR.0 => self.state.on_key_page(false),
+            x if x == VK_NEXT.0 => self.state.on_key_page(true),
             x if x == VK_TAB.0 => self.state.on_key_tab(),
             x if x == VK_RETURN.0 => self.state.on_key_enter(),
             x if x == VK_BACK.0 => self.state.on_backspace(),
@@ -1540,7 +1545,7 @@ pub fn run() -> ZephResult<()> {
                     frecency: &req.frecency,
                     rem_base_px: req.rem_base_px,
                     rates: &req.rates,
-                    limit: 10,
+                    limit: 30,
                 };
 
                 let target = HWND(worker_hwnd_raw as *mut core::ffi::c_void);
@@ -1849,6 +1854,12 @@ unsafe extern "system" fn main_wnd_proc(
         WM_RBUTTONDOWN => {
             let (x, y) = unpack_lparam_xy(lparam);
             ctx.on_mouse_click(x, y, false);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            let effect = ctx.state.on_mouse_wheel(wheel_delta);
+            ctx.apply_effect(effect);
             LRESULT(0)
         }
         WM_DPICHANGED => {

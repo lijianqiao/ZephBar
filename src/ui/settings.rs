@@ -205,6 +205,38 @@ impl SettingsState {
         self.sync_scroll();
     }
 
+    /// 供鼠标滚轮或翻页键平滑滚动设置项列表
+    pub fn scroll_by(&mut self, delta_rows: isize) -> bool {
+        if self.rows.is_empty() || delta_rows == 0 {
+            return false;
+        }
+        let prev_sel = self.selected;
+        let prev_off = self.scroll_offset;
+        let max_offset = self.rows.len().saturating_sub(SETTINGS_VISIBLE_ROWS);
+        let steps = delta_rows.unsigned_abs();
+
+        if delta_rows > 0 {
+            if self.scroll_offset < max_offset {
+                self.scroll_offset = (self.scroll_offset + steps).min(max_offset);
+                if self.selected < self.scroll_offset {
+                    self.selected = self.scroll_offset;
+                }
+            } else {
+                self.selected = (self.selected + steps).min(self.rows.len() - 1);
+            }
+        } else if self.scroll_offset > 0 {
+            self.scroll_offset = self.scroll_offset.saturating_sub(steps);
+            let max_vis = (self.scroll_offset + SETTINGS_VISIBLE_ROWS - 1).min(self.rows.len() - 1);
+            if self.selected > max_vis {
+                self.selected = max_vis;
+            }
+        } else {
+            self.selected = self.selected.saturating_sub(steps);
+        }
+
+        self.selected != prev_sel || self.scroll_offset != prev_off
+    }
+
     pub fn visible_window(&self) -> (usize, &[SettingsRow]) {
         if self.rows.is_empty() {
             return (0, &[]);

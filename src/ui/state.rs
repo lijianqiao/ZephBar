@@ -11,8 +11,8 @@ use crate::core::router::{
 };
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
-    CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, HEADER_TOTAL_HEIGHT, compute_target_capsule,
-    compute_target_preview, compute_target_settings,
+    CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, HEADER_TOTAL_HEIGHT, MAX_VISIBLE_ROWS,
+    compute_target_capsule, compute_target_preview, compute_target_settings,
 };
 use crate::ui::settings::{SettingsAction, SettingsSnapshot, SettingsState};
 use crate::ui::spring::IslandSprings;
@@ -75,6 +75,7 @@ pub struct IslandState {
     pub springs: IslandSprings,
     pub results: Vec<SearchItem>,
     pub selected_index: usize,
+    pub scroll_offset: usize,
     pub selected_action: usize,
     pub generation: u64,
     /// 高危脚本二次确认卡片
@@ -105,6 +106,7 @@ impl IslandState {
             springs: IslandSprings::new_collapsed(),
             results: Vec::new(),
             selected_index: 0,
+            scroll_offset: 0,
             selected_action: 0,
             generation: 0,
             pending_confirm: None,
@@ -131,12 +133,37 @@ impl IslandState {
             .unwrap_or(&[])
     }
 
+    /// 返回当前可见滑动窗口 `(起始绝对下标, 可见候选切片)`（单屏最多 `MAX_VISIBLE_ROWS` 条）
+    pub fn visible_results_window(&self) -> (usize, &[SearchItem]) {
+        if self.results.is_empty() {
+            return (0, &[]);
+        }
+        let start = self.scroll_offset.min(self.results.len() - 1);
+        let end = (start + MAX_VISIBLE_ROWS).min(self.results.len());
+        (start, &self.results[start..end])
+    }
+
+    fn sync_result_scroll(&mut self) {
+        if self.results.is_empty() {
+            self.scroll_offset = 0;
+            return;
+        }
+        let max_offset = self.results.len().saturating_sub(MAX_VISIBLE_ROWS);
+        if self.selected_index < self.scroll_offset {
+            self.scroll_offset = self.selected_index;
+        } else if self.selected_index >= self.scroll_offset + MAX_VISIBLE_ROWS {
+            self.scroll_offset = self.selected_index + 1 - MAX_VISIBLE_ROWS;
+        }
+        self.scroll_offset = self.scroll_offset.min(max_offset);
+    }
+
     /// 热键呼出：重置搜索框与前缀，并设定从顶部紧凑灵动岛弹性张开的起点
     pub fn open(&mut self) {
         self.input.clear();
         self.search_mode = SearchMode::Global;
         self.results.clear();
         self.selected_index = 0;
+        self.scroll_offset = 0;
         self.selected_action = 0;
         self.pending_confirm = None;
         self.preview_title.clear();
@@ -163,6 +190,7 @@ impl IslandState {
         }
         self.search_mode = next_mode;
         self.selected_index = 0;
+        self.scroll_offset = 0;
         self.selected_action = 0;
         self.on_query_changed()
     }
@@ -216,6 +244,7 @@ impl IslandState {
         self.input.clear();
         self.results.clear();
         self.selected_index = 0;
+        self.scroll_offset = 0;
         self.selected_action = 0;
         self.pending_confirm = None;
         self.preview_title.clear();
@@ -244,6 +273,8 @@ impl IslandState {
         }
 
         self.generation = self.generation.wrapping_add(1);
+        self.selected_index = 0;
+        self.scroll_offset = 0;
         self.selected_action = 0;
 
         UiEffect::DispatchSearch {
@@ -283,9 +314,11 @@ impl IslandState {
         self.results = items;
         if self.results.is_empty() {
             self.selected_index = 0;
+            self.scroll_offset = 0;
             self.mode = IslandMode::ExpandedBar;
         } else {
             self.selected_index = self.selected_index.min(self.results.len() - 1);
+            self.sync_result_scroll();
             if self.mode == IslandMode::ExpandedBar
                 || (self.mode == IslandMode::SubMenu && self.active_sub_actions().is_empty())
             {
@@ -310,6 +343,7 @@ impl IslandState {
                 } else {
                     self.selected_index - 1
                 };
+                self.sync_result_scroll();
                 UiEffect::Redraw
             }
             IslandMode::SubMenu if !self.active_sub_actions().is_empty() => {
@@ -334,12 +368,107 @@ impl IslandState {
             }
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = (self.selected_index + 1) % self.results.len();
+                self.sync_result_scroll();
                 UiEffect::Redraw
             }
             IslandMode::SubMenu if !self.active_sub_actions().is_empty() => {
                 let len = self.active_sub_actions().len();
                 self.selected_action = (self.selected_action + 1) % len;
                 UiEffect::Redraw
+            }
+            _ => UiEffect::None,
+        }
+    }
+
+    /// PageUp / PageDown 快速翻页（每次按可见行数跳转，不回绕越界）
+    pub fn on_key_page(&mut self, page_down: bool) -> UiEffect {
+        self.pending_confirm = None;
+        match self.mode {
+            IslandMode::Settings if !self.settings.rows.is_empty() => {
+                let step = if page_down {
+                    crate::ui::settings::SETTINGS_VISIBLE_ROWS as isize
+                } else {
+                    -(crate::ui::settings::SETTINGS_VISIBLE_ROWS as isize)
+                };
+                if self.settings.scroll_by(step) {
+                    UiEffect::Redraw
+                } else {
+                    UiEffect::None
+                }
+            }
+            IslandMode::ExpandedList if !self.results.is_empty() => {
+                let prev_sel = self.selected_index;
+                let prev_off = self.scroll_offset;
+                if page_down {
+                    self.selected_index =
+                        (self.selected_index + MAX_VISIBLE_ROWS).min(self.results.len() - 1);
+                } else {
+                    self.selected_index = self.selected_index.saturating_sub(MAX_VISIBLE_ROWS);
+                }
+                self.sync_result_scroll();
+                if self.selected_index != prev_sel || self.scroll_offset != prev_off {
+                    UiEffect::Redraw
+                } else {
+                    UiEffect::None
+                }
+            }
+            _ => UiEffect::None,
+        }
+    }
+
+    /// 鼠标滚轮事件（`wheel_delta > 0` 向上滚，`< 0` 向下滚；首格即平滑滚动可视窗口）
+    pub fn on_mouse_wheel(&mut self, wheel_delta: i16) -> UiEffect {
+        if wheel_delta == 0 {
+            return UiEffect::None;
+        }
+        self.pending_confirm = None;
+        let steps = (wheel_delta.unsigned_abs() / 120).max(1) as usize;
+        let scroll_down = wheel_delta < 0;
+
+        match self.mode {
+            IslandMode::Settings => {
+                let delta = if scroll_down {
+                    steps as isize
+                } else {
+                    -(steps as isize)
+                };
+                if self.settings.scroll_by(delta) {
+                    UiEffect::Redraw
+                } else {
+                    UiEffect::None
+                }
+            }
+            IslandMode::ExpandedList if !self.results.is_empty() => {
+                let prev_sel = self.selected_index;
+                let prev_off = self.scroll_offset;
+                let max_offset = self.results.len().saturating_sub(MAX_VISIBLE_ROWS);
+
+                if scroll_down {
+                    if self.scroll_offset < max_offset {
+                        self.scroll_offset = (self.scroll_offset + steps).min(max_offset);
+                        if self.selected_index < self.scroll_offset {
+                            self.selected_index = self.scroll_offset;
+                        }
+                    } else {
+                        self.selected_index =
+                            (self.selected_index + steps).min(self.results.len() - 1);
+                    }
+                } else if self.scroll_offset > 0 {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(steps);
+                    let max_vis_idx =
+                        (self.scroll_offset + MAX_VISIBLE_ROWS - 1).min(self.results.len() - 1);
+                    if self.selected_index > max_vis_idx {
+                        self.selected_index = max_vis_idx;
+                    }
+                } else {
+                    self.selected_index = self.selected_index.saturating_sub(steps);
+                }
+
+                if self.selected_index != prev_sel || self.scroll_offset != prev_off {
+                    UiEffect::Redraw
+                } else {
+                    UiEffect::None
+                }
             }
             _ => UiEffect::None,
         }
@@ -703,5 +832,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn result_list_should_scroll_with_arrow_keys_and_mouse_wheel() {
+        let mut state = IslandState::new();
+        state.open();
+        let items: Vec<SearchItem> = (0..12)
+            .map(|i| {
+                let mut item = sample_item();
+                item.id = format!("item:{i}");
+                item.title = format!("文件 {i}");
+                item
+            })
+            .collect();
+        assert!(state.apply_search_results(state.generation, items));
+
+        let (start, vis) = state.visible_results_window();
+        assert_eq!(start, 0);
+        assert_eq!(vis.len(), MAX_VISIBLE_ROWS);
+
+        // 连续按方向键下超过第 1 页（5 条），滚动窗口必须跟随推进到第 6、7 条
+        for _ in 0..6 {
+            assert_eq!(state.on_key_down(), UiEffect::Redraw);
+        }
+        assert_eq!(state.selected_index, 6);
+        assert_eq!(state.scroll_offset, 2);
+        let (start2, vis2) = state.visible_results_window();
+        assert_eq!(start2, 2);
+        assert_eq!(vis2[0].id, "item:2");
+        assert_eq!(vis2[4].id, "item:6");
+
+        // 鼠标向下滚 2 格：窗口推进到 4..9，选中项保持在可见区内
+        assert_eq!(state.on_mouse_wheel(-240), UiEffect::Redraw);
+        assert_eq!(state.scroll_offset, 4);
+        assert!(state.selected_index >= 4 && state.selected_index < 9);
+
+        // 鼠标向上滚 10 格：安全停在顶部 0
+        assert_eq!(state.on_mouse_wheel(1200), UiEffect::Redraw);
+        assert_eq!(state.scroll_offset, 0);
+
+        // 在第 0 项按方向键上回绕到末尾第 11 项，窗口自动切到最后一页
+        state.selected_index = 0;
+        assert_eq!(state.on_key_up(), UiEffect::Redraw);
+        assert_eq!(state.selected_index, 11);
+        assert_eq!(state.scroll_offset, 12 - MAX_VISIBLE_ROWS);
     }
 }
