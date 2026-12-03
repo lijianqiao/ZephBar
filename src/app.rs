@@ -19,7 +19,8 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -28,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
     WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::core::apps::{AppEntry, launch_app, open_path, reveal_in_explorer, scan_installed_apps};
@@ -62,7 +63,9 @@ use crate::platform::graphics::{
     CaretPixelPos, LiquidGlassRenderer, render_pill_idle_layered_window,
     render_toast_layered_window,
 };
-use crate::platform::hotkey::{GlobalHotkey, HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE};
+use crate::platform::hotkey::{
+    GlobalHotkey, HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE, format_hotkey_from_vk, is_modifier_vk,
+};
 use crate::platform::ime;
 use crate::platform::is_windows_11_or_newer;
 use crate::platform::process::ProcessOutput;
@@ -75,8 +78,13 @@ use crate::service::{ServiceStateKind, query_service_status, request_elevated_se
 use crate::storage::config::{AppConfig, ConfigStore};
 use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
 use crate::storage::paths::{AppPaths, BootstrapConfig, migrate_directory, write_bootstrap_atomic};
-use crate::ui::layout::{compute_frame_layout, compute_settings_row_rects, hit_test_capsule};
-use crate::ui::settings::{SettingsAction, SettingsSnapshot};
+use crate::ui::layout::{
+    compute_frame_layout, compute_settings_header_layout, compute_settings_row_rects,
+    hit_test_capsule,
+};
+use crate::ui::settings::{
+    HotkeyTarget, SETTINGS_TABS, SettingsAction, SettingsSnapshot, SettingsTab,
+};
 use crate::ui::state::{IslandMode, IslandState, UiEffect};
 
 /// 定时器 ID：灵动岛弹簧动效（收敛后立即销毁，保证 0.0% 静默 CPU）
@@ -344,6 +352,10 @@ impl AppContext {
             .files
             .update_excludes(cfg.index_exclude_dirs.clone());
         self.rates = RateTable::load_or_default(&self.paths.rates_cache_file());
+        if let Some(hk) = &mut self.hotkey {
+            let _ = hk.update_toggle_hotkey(&cfg.hotkey);
+            let _ = hk.update_clipboard_hotkey(&cfg.clipboard_hotkey);
+        }
         if is_autostart_enabled() != cfg.auto_start {
             let _ = set_autostart_enabled(cfg.auto_start);
         }
@@ -368,6 +380,14 @@ impl AppContext {
         if !should_hide_os_window(self.state.is_visible(), self.window_shown) {
             return;
         }
+        if self.state.settings.recording_hotkey.is_some() {
+            self.state.settings.recording_hotkey = None;
+            if !self.state.fullscreen_suppressed
+                && let Some(hk) = &mut self.hotkey
+            {
+                let _ = hk.resume();
+            }
+        }
         self.window_shown = false;
         ime::cancel_composition(self.hwnd);
         if self.state.is_visible() {
@@ -389,10 +409,15 @@ impl AppContext {
     fn build_settings_snapshot(&self) -> SettingsSnapshot {
         let cfg = self.config_store.get();
         SettingsSnapshot {
+            hotkey: cfg.hotkey.clone(),
+            clipboard_hotkey: cfg.clipboard_hotkey.clone(),
             dnd_enabled: cfg.dnd_enabled,
             island_persistent: cfg.island_persistent,
             auto_start: cfg.auto_start,
             auto_paste: cfg.auto_paste,
+            quick_note_format: cfg.quick_note_format.clone(),
+            default_search_url: cfg.default_search_url.clone(),
+            custom_commands: cfg.custom_commands.clone(),
             active_backend: self.shared.files.active_backend_name().to_string(),
             service_state: query_service_status(),
             user_data_dir: self.paths.user_data_dir.display().to_string(),
@@ -611,6 +636,70 @@ impl AppContext {
                 } else {
                     "剪贴板自动粘贴已关闭".into()
                 });
+            }
+            SettingsAction::ToggleQuickNoteFormat => {
+                let mut cfg = self.config_store.get().clone();
+                let next_md = !cfg.quick_note_format.trim().eq_ignore_ascii_case("md");
+                cfg.quick_note_format = if next_md {
+                    "md".to_string()
+                } else {
+                    "txt".to_string()
+                };
+                let _ = self.config_store.update(cfg);
+                self.refresh_recent_notes();
+                toast_msg = Some(if next_md {
+                    "默认速记格式已切换为 Markdown (Inbox.md)".into()
+                } else {
+                    "默认速记格式已切换为纯文本 (Inbox.txt)".into()
+                });
+            }
+            SettingsAction::CycleDefaultSearchEngine => {
+                let mut cfg = self.config_store.get().clone();
+                let lower = cfg.default_search_url.to_ascii_lowercase();
+                let (next_url, tip) = if lower.contains("bing.com") {
+                    (
+                        "https://www.google.com/search?q={q}",
+                        "默认网页搜索：Google",
+                    )
+                } else if lower.contains("google.com") {
+                    ("https://www.baidu.com/s?wd={q}", "默认网页搜索：百度")
+                } else {
+                    (
+                        "https://www.bing.com/search?q={q}",
+                        "默认网页搜索：必应 Bing",
+                    )
+                };
+                cfg.default_search_url = next_url.to_string();
+                let _ = self.config_store.update(cfg);
+                toast_msg = Some(tip.to_string());
+            }
+            SettingsAction::StartRecordHotkey(target) => {
+                if let Some(hk) = &mut self.hotkey {
+                    hk.suspend();
+                }
+                let snap = self.build_settings_snapshot();
+                self.state.settings.set_recording(Some(target), &snap);
+                self.render_now();
+                return;
+            }
+            SettingsAction::DeleteCustomCommand(trigger) => {
+                let mut cfg = self.config_store.get().clone();
+                let before = cfg.custom_commands.len();
+                cfg.custom_commands
+                    .retain(|c| !c.trigger.eq_ignore_ascii_case(&trigger));
+                if cfg.custom_commands.len() != before {
+                    let _ = self.config_store.update(cfg);
+                    toast_msg = Some(format!("已删除自定义指令 /{trigger}"));
+                }
+            }
+            SettingsAction::PrefillCommand(text) => {
+                self.cancel_hotkey_recording();
+                let effect = self.state.exit_settings_to_search(Some(&text));
+                self.apply_effect(effect);
+                return;
+            }
+            SettingsAction::InfoOnly => {
+                return;
             }
             SettingsAction::ToggleUsnService => {
                 let install = query_service_status() == ServiceStateKind::NotInstalled;
@@ -857,10 +946,15 @@ impl AppContext {
             }
             ItemAction::AppendNote(note) => {
                 let target = self.resolve_quick_note_path();
+                let file_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Inbox.txt")
+                    .to_string();
                 match append_quick_note(&target, &note) {
                     Ok(_) => {
                         self.refresh_recent_notes();
-                        self.show_toast("闪念已记录到 Inbox.md");
+                        self.show_toast(&format!("闪念已记录到 {file_name}"));
                     }
                     Err(err) => self.show_toast(&format!("记录失败: {err}")),
                 }
@@ -960,13 +1054,92 @@ impl AppContext {
     }
 
     fn resolve_quick_note_path(&self) -> PathBuf {
-        self.config_store
-            .get()
-            .quick_note_path
+        let cfg = self.config_store.get();
+        cfg.quick_note_path
             .as_ref()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.paths.default_inbox_file())
+            .unwrap_or_else(|| {
+                self.paths
+                    .default_inbox_file_for_format(&cfg.quick_note_format)
+            })
+    }
+
+    fn cancel_hotkey_recording(&mut self) {
+        if self.state.settings.recording_hotkey.is_some() {
+            self.state.settings.recording_hotkey = None;
+            if !self.state.fullscreen_suppressed
+                && let Some(hk) = &mut self.hotkey
+            {
+                let _ = hk.resume();
+            }
+        }
+    }
+
+    fn finish_record_hotkey(&mut self, target: HotkeyTarget, vk: u16) {
+        if vk == VK_ESCAPE.0 {
+            self.cancel_hotkey_recording();
+            let snap = self.build_settings_snapshot();
+            self.state.settings.rebuild(&snap);
+            self.render_now();
+            self.show_toast("已取消热键录制");
+            return;
+        }
+        if is_modifier_vk(vk) {
+            return;
+        }
+
+        let ctrl = is_key_down(VK_CONTROL.0 as i32);
+        let alt = is_key_down(VK_MENU.0 as i32);
+        let shift = is_key_down(VK_SHIFT.0 as i32);
+        let win = is_key_down(VK_LWIN.0 as i32) || is_key_down(VK_RWIN.0 as i32);
+
+        let Some(combo) = format_hotkey_from_vk(ctrl, alt, shift, win, vk) else {
+            self.show_toast("需包含 Ctrl / Alt / Win 修饰键或 F1~F12");
+            return;
+        };
+
+        // 先恢复热键管理器至非挂起态，让系统真实校验目标组合键是否被其他软件占用
+        self.state.settings.recording_hotkey = None;
+        if let Some(hk) = &mut self.hotkey
+            && !self.state.fullscreen_suppressed
+        {
+            let _ = hk.resume();
+        }
+
+        let update_res = if let Some(hk) = &mut self.hotkey {
+            match target {
+                HotkeyTarget::Toggle => hk.update_toggle_hotkey(&combo),
+                HotkeyTarget::Clipboard => hk.update_clipboard_hotkey(&combo),
+            }
+        } else {
+            Ok(combo.clone())
+        };
+
+        match update_res {
+            Ok(canonical) => {
+                let mut cfg = self.config_store.get().clone();
+                match target {
+                    HotkeyTarget::Toggle => cfg.hotkey = canonical.clone(),
+                    HotkeyTarget::Clipboard => cfg.clipboard_hotkey = canonical.clone(),
+                }
+                let _ = self.config_store.update(cfg);
+                let snap = self.build_settings_snapshot();
+                self.state.settings.rebuild(&snap);
+                self.render_now();
+                let label = match target {
+                    HotkeyTarget::Toggle => "全局呼出热键",
+                    HotkeyTarget::Clipboard => "剪贴板热键",
+                };
+                self.show_toast(&format!("{label}已更新为 {canonical}"));
+            }
+            Err(err) => {
+                let snap = self.build_settings_snapshot();
+                self.state.settings.rebuild(&snap);
+                self.render_now();
+                self.show_toast(&format!("{err}"));
+            }
+        }
     }
 
     fn refresh_recent_notes(&self) {
@@ -1196,6 +1369,24 @@ impl AppContext {
         }
 
         if is_left && self.state.mode == IslandMode::Settings {
+            let hdr = compute_settings_header_layout(layout.capsule);
+            if hdr.back_btn_rect.contains(lx, ly) {
+                self.cancel_hotkey_recording();
+                let effect = self.state.exit_settings_to_search(None);
+                self.apply_effect(effect);
+                return;
+            }
+            for (idx, tab_rect) in hdr.tab_rects.iter().enumerate() {
+                if tab_rect.contains(lx, ly)
+                    && let Some(&(tab, _)) = SETTINGS_TABS.get(idx)
+                {
+                    self.cancel_hotkey_recording();
+                    let snap = self.build_settings_snapshot();
+                    self.state.settings.set_tab(tab, &snap);
+                    self.render_now();
+                    return;
+                }
+            }
             let (_, vis) = self.state.settings.visible_window();
             let rects = compute_settings_row_rects(layout.capsule, vis.len());
             for (idx, row) in rects.iter().enumerate() {
@@ -1206,6 +1397,14 @@ impl AppContext {
                     return;
                 }
             }
+            return;
+        }
+
+        if is_left
+            && let Some(gear_rect) = layout.settings_btn_rect
+            && gear_rect.contains(lx, ly)
+        {
+            self.open_settings_panel();
             return;
         }
 
@@ -1236,8 +1435,53 @@ impl AppContext {
         if !self.state.is_visible() {
             return;
         }
+
+        // 若配置中心正处于热键按键录制态，优先拦截组合键而不触发常规导航
+        if self.state.mode == IslandMode::Settings
+            && let Some(target) = self.state.settings.recording_hotkey
+        {
+            self.finish_record_hotkey(target, vk);
+            return;
+        }
+
         let shift = is_key_down(VK_SHIFT.0 as i32);
         let ctrl = is_key_down(VK_CONTROL.0 as i32);
+
+        // Ctrl + , 随时直达配置中心（配置页内再次按 Ctrl+, 退回搜索框）
+        if ctrl && vk == VK_OEM_COMMA.0 {
+            if self.state.mode == IslandMode::Settings {
+                let effect = self.state.exit_settings_to_search(None);
+                self.apply_effect(effect);
+            } else {
+                self.open_settings_panel();
+            }
+            return;
+        }
+
+        // 配置中心内支持 ← / → / Tab / Ctrl+1~3 快速切换三大分栏
+        if self.state.mode == IslandMode::Settings {
+            if ctrl && (0x31..=0x33).contains(&vk) {
+                let idx = (vk - 0x31) as usize;
+                if let Some(tab) = SettingsTab::from_index(idx) {
+                    let snap = self.build_settings_snapshot();
+                    self.state.settings.set_tab(tab, &snap);
+                    self.render_now();
+                    return;
+                }
+            }
+            if vk == VK_LEFT.0 || (vk == VK_TAB.0 && shift) {
+                let snap = self.build_settings_snapshot();
+                self.state.settings.cycle_tab(-1, &snap);
+                self.render_now();
+                return;
+            }
+            if vk == VK_RIGHT.0 || vk == VK_TAB.0 {
+                let snap = self.build_settings_snapshot();
+                self.state.settings.cycle_tab(1, &snap);
+                self.render_now();
+                return;
+            }
+        }
 
         if ctrl && vk == VK_A.0 {
             self.state.input.select_all();
@@ -1453,7 +1697,9 @@ pub fn run() -> ZephResult<()> {
         .as_ref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| paths.default_inbox_file());
+        .unwrap_or_else(|| {
+            paths.default_inbox_file_for_format(&config_store.get().quick_note_format)
+        });
     let initial_notes = read_recent_notes(&initial_notes_path, 5);
     let shared = Arc::new(SharedSearchData {
         apps: RwLock::new(Arc::from(Vec::new())),
@@ -1501,14 +1747,16 @@ pub fn run() -> ZephResult<()> {
         ctx.renderer = Some(renderer);
 
         let tray = TrayIcon::create(hwnd)?;
-        let hotkey = match GlobalHotkey::register_default(hwnd) {
+        let toggle_spec = ctx.config_store.get().hotkey.clone();
+        let clip_spec = ctx.config_store.get().clipboard_hotkey.clone();
+        let hotkey = match GlobalHotkey::register_from_config(hwnd, &toggle_spec, &clip_spec) {
             Ok(hk) => hk,
             Err(ZephError::HotkeyConflict { shortcut }) => {
                 tray.show_warning_balloon(
                     "ZephBar 热键冲突",
-                    &format!("默认热键 {shortcut} 已被其他程序占用，可通过系统托盘单击呼出。"),
+                    &format!("热键 {shortcut} 已被其他程序占用，可通过托盘打开配置页修改热键。"),
                 );
-                GlobalHotkey::inactive(hwnd)
+                GlobalHotkey::inactive(hwnd, &toggle_spec, &clip_spec)
             }
             Err(err) => return Err(err),
         };
@@ -1756,7 +2004,12 @@ pub fn run() -> ZephResult<()> {
         ctx.refresh_fullscreen_dnd();
         ctx.sync_pill_idle_visibility();
         if !ctx.state.fullscreen_suppressed {
-            ctx.show_toast("ZephBar 已就绪 · Alt + Space");
+            let hk_label = ctx
+                .hotkey
+                .as_ref()
+                .map(|h| h.toggle_label().to_string())
+                .unwrap_or_else(|| ctx.config_store.get().hotkey.clone());
+            ctx.show_toast(&format!("ZephBar 已就绪 · {hk_label}"));
         }
     }
 
@@ -1809,6 +2062,7 @@ unsafe extern "system" fn main_wnd_proc(
             | WM_ACTIVATE
             | WM_TIMER
             | WM_KEYDOWN
+            | WM_SYSKEYDOWN
             | WM_CHAR
             | WM_IME_STARTCOMPOSITION
             | WM_IME_COMPOSITION
@@ -1945,7 +2199,7 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             ctx.on_keydown((wparam.0 & 0xFFFF) as u16);
             LRESULT(0)
         }

@@ -13,12 +13,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ZephError, ZephResult};
 
+/// 用户自定义 `/` 斜杠快捷指令配置项
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandConfig {
+    /// 触发关键词（不含前导 `/`），如 `"bing"`
+    pub trigger: String,
+    /// 下拉菜单中展示的功能名称，如 `"必应搜索"`
+    pub title: String,
+    /// 目标地址：支持 URL（可用 `{q}` 表示查询词占位符）或本地文件/目录路径
+    pub target: String,
+}
+
 /// 全局可配置项（存放在 `%APPDATA%\ZephBar\config.toml`，支持热重载）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// 全局呼出热键描述
+    /// 全局呼出热键描述（支持界面点击录制修改）
     pub hotkey: String,
+    /// 剪贴板历史独立呼出热键描述（支持界面点击录制修改）
+    pub clipboard_hotkey: String,
     /// 全屏游戏/全屏视频免打扰开关（默认开启，不弹窗不吞键）
     pub dnd_enabled: bool,
     /// 全屏免打扰放行白名单（进程名，如 windowsterminal.exe）
@@ -29,8 +42,14 @@ pub struct AppConfig {
     pub island_persistent: bool,
     /// 是否随 Windows 开机自启（HKCU Run，免管理员）
     pub auto_start: bool,
-    /// 闪念快捕目标 Markdown 文件路径（为空时默认写至用户数据目录 Inbox.md）
+    /// 闪念快捕默认文件格式："txt"（默认，记事本秒开）| "md"（Markdown 列表兼容）
+    pub quick_note_format: String,
+    /// 闪念快捕自定义文件路径（为空时默认写至用户数据目录 Inbox.txt / Inbox.md）
     pub quick_note_path: Option<String>,
+    /// 默认网页搜索引擎 URL 模板（使用 `{q}` 代表查询词，全局无本地命中时兜底）
+    pub default_search_url: String,
+    /// 用户自定义 `/` 斜杠指令列表
+    pub custom_commands: Vec<CustomCommandConfig>,
     /// CSS px ↔ rem 换算基准根字号（默认 16.0）
     pub rem_base_px: f32,
     /// 剪贴板选中后是否尝试自动模拟 Ctrl+V 粘贴
@@ -59,12 +78,16 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hotkey: "Alt+Space".to_string(),
+            clipboard_hotkey: "Ctrl+Shift+V".to_string(),
             dnd_enabled: true,
             dnd_whitelist: vec!["windowsterminal.exe".to_string()],
             dnd_blacklist: Vec::new(),
             island_persistent: false,
             auto_start: false,
+            quick_note_format: "txt".to_string(),
             quick_note_path: None,
+            default_search_url: "https://www.bing.com/search?q={q}".to_string(),
+            custom_commands: Vec::new(),
             rem_base_px: 16.0,
             auto_paste: true,
             clipboard_max_items: 500,

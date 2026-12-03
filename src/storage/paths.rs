@@ -111,8 +111,13 @@ impl AppPaths {
         self.user_data_dir.join("scripts")
     }
 
-    pub fn default_inbox_file(&self) -> PathBuf {
-        self.user_data_dir.join("Inbox.md")
+    /// 默认速记本路径（默认纯文本 `Inbox.txt`，选择 Markdown 时返回 `Inbox.md`）
+    pub fn default_inbox_file_for_format(&self, format: &str) -> PathBuf {
+        if format.trim().eq_ignore_ascii_case("md") {
+            self.user_data_dir.join("Inbox.md")
+        } else {
+            self.user_data_dir.join("Inbox.txt")
+        }
     }
 
     pub fn index_dir(&self) -> PathBuf {

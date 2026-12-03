@@ -870,8 +870,8 @@ fn builtin_command_defs() -> [(
         ),
         (
             "cmd:inbox",
-            "打开速记本 Inbox.md",
-            "查看或编辑所有本地闪念速记条目 (inbox)",
+            "打开速记本",
+            "查看或编辑所有本地闪念速记条目 (默认 Inbox.txt，兼容 .md)",
             "inbox note 速记 闪念",
             ItemAction::OpenQuickNoteFile,
         ),
@@ -984,7 +984,7 @@ fn query_quick_note_items(
         out.push(SearchItem {
             id: "quick_note:save".to_string(),
             title: format!("保存速记：{query}"),
-            subtitle: "回车附带时间戳追加写入 Inbox.md".to_string(),
+            subtitle: "回车附带时间戳追加写入本地速记本".to_string(),
             tag: "速记".to_string(),
             score: 3000,
             color_rgba: None,
@@ -1023,8 +1023,8 @@ fn query_quick_note_items(
     if query.is_empty() {
         out.push(SearchItem {
             id: "quick_note:open_file".to_string(),
-            title: "打开速记本 Inbox.md".to_string(),
-            subtitle: "使用默认编辑器查看全部 Markdown 速记".to_string(),
+            title: "打开速记本".to_string(),
+            subtitle: "使用系统默认编辑器查看全部闪念速记（默认 Inbox.txt）".to_string(),
             tag: "文件".to_string(),
             score: 1000,
             color_rgba: None,

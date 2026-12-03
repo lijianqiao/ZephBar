@@ -85,6 +85,8 @@ pub struct IslandState {
     pub preview_body: String,
     /// 原生设置中心列表状态
     pub settings: SettingsState,
+    /// 从已展开的搜索界面切入配置中心时记录返回路径，Esc / 返回箭头优先退回搜索框
+    pub settings_return_to_search: bool,
     /// 是否启用全屏免打扰模式（默认开启）
     pub dnd_enabled: bool,
     /// 当前是否正处于全屏游戏/视频免打扰暂停状态
@@ -113,6 +115,7 @@ impl IslandState {
             preview_title: String::new(),
             preview_body: String::new(),
             settings: SettingsState::default(),
+            settings_return_to_search: false,
             dnd_enabled: true,
             fullscreen_suppressed: false,
         }
@@ -168,6 +171,8 @@ impl IslandState {
         self.pending_confirm = None;
         self.preview_title.clear();
         self.preview_body.clear();
+        self.settings.recording_hotkey = None;
+        self.settings_return_to_search = false;
         self.generation = self.generation.wrapping_add(1);
         self.mode = IslandMode::ExpandedBar;
         self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
@@ -215,17 +220,47 @@ impl IslandState {
         }
     }
 
-    /// 展开原生设置中心面板
+    /// 展开原生设置中心面板（保留来源标志：若从搜索条齿轮进入，则平滑形变并支持返回搜索框）
     pub fn open_settings(&mut self, snap: &SettingsSnapshot) {
+        let from_visible_search = matches!(
+            self.mode,
+            IslandMode::ExpandedBar
+                | IslandMode::ExpandedList
+                | IslandMode::SubMenu
+                | IslandMode::InlinePreview
+        );
+        self.settings_return_to_search = from_visible_search;
         self.input.clear();
         self.search_mode = SearchMode::Global;
         self.results.clear();
         self.pending_confirm = None;
+        self.settings.recording_hotkey = None;
         self.generation = self.generation.wrapping_add(1);
         self.settings.rebuild(snap);
         self.mode = IslandMode::Settings;
-        self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
+        if !from_visible_search {
+            self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
+        }
         self.sync_spring_targets();
+    }
+
+    /// 从配置中心平滑退回主搜索输入框（可选预填斜杠指令）
+    pub fn exit_settings_to_search(&mut self, prefill: Option<&str>) -> UiEffect {
+        self.settings.recording_hotkey = None;
+        self.settings_return_to_search = false;
+        self.input.clear();
+        self.search_mode = SearchMode::Global;
+        self.results.clear();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.selected_action = 0;
+        self.pending_confirm = None;
+        self.mode = IslandMode::ExpandedBar;
+        if let Some(text) = prefill {
+            self.input.insert_str(text);
+        }
+        self.sync_spring_targets();
+        self.on_query_changed()
     }
 
     /// 进入内嵌多行输出预览面板（脚本输出 / 长句翻译 / 剪贴板全文）
@@ -249,6 +284,8 @@ impl IslandState {
         self.pending_confirm = None;
         self.preview_title.clear();
         self.preview_body.clear();
+        self.settings.recording_hotkey = None;
+        self.settings_return_to_search = false;
         self.generation = self.generation.wrapping_add(1);
         self.springs.snap_all(180.0, 34.0, 17.0, 0.0);
     }
@@ -648,7 +685,15 @@ impl IslandState {
                 self.sync_spring_targets();
                 UiEffect::Redraw
             }
-            IslandMode::ExpandedList | IslandMode::ExpandedBar | IslandMode::Settings => {
+            IslandMode::Settings => {
+                if self.settings_return_to_search {
+                    self.exit_settings_to_search(None)
+                } else {
+                    self.hide();
+                    UiEffect::HideWindow
+                }
+            }
+            IslandMode::ExpandedList | IslandMode::ExpandedBar => {
                 self.hide();
                 UiEffect::HideWindow
             }

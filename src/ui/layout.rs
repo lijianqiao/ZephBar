@@ -36,7 +36,7 @@ pub const TOAST_HEIGHT: f32 = 38.0;
 pub const PILL_IDLE_WIDTH: f32 = 148.0;
 pub const PILL_IDLE_HEIGHT: f32 = 28.0;
 /// 原生设置中心面板目标高度
-pub const SETTINGS_CAPSULE_HEIGHT: f32 = 382.0;
+pub const SETTINGS_CAPSULE_HEIGHT: f32 = 408.0;
 /// Phase 1 最多同时展示的候选行数
 pub const MAX_VISIBLE_ROWS: usize = 5;
 /// 内嵌多行文本预览面板高度（脚本输出 / 长句翻译）
@@ -98,11 +98,21 @@ pub struct IslandLayout {
     pub corner_radius: f32,
     pub prefix_pill_rect: Option<RectF>,
     pub search_text_rect: RectF,
+    /// 搜索栏最右侧的设置齿轮图标按钮区域
+    pub settings_btn_rect: Option<RectF>,
     /// 搜索框下方的 5 枚模式选择胶囊区域（搜索 / 计算 / 翻译 / 指令 / 速记）
     pub mode_pill_rects: Vec<RectF>,
     pub divider_y: Option<f32>,
     pub row_rects: Vec<RectF>,
     pub submenu_rect: Option<RectF>,
+}
+
+/// 配置中心顶部导航栏（返回按钮 + 3 枚分栏胶囊）布局区域
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsHeaderLayout {
+    pub back_btn_rect: RectF,
+    pub title_rect: RectF,
+    pub tab_rects: [RectF; 3],
 }
 
 /// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸
@@ -160,13 +170,35 @@ pub fn compute_target_settings() -> CapsuleTarget {
     }
 }
 
+/// 计算配置中心顶栏（返回按钮 + 3 枚分栏胶囊：常规 / 快捷键与指令 / 引擎与服务）
+pub fn compute_settings_header_layout(capsule: RectF) -> SettingsHeaderLayout {
+    let back_btn_rect = RectF::from_xywh(capsule.left + 16.0, capsule.top + 12.0, 28.0, 26.0);
+    let title_rect = RectF::from_xywh(capsule.left + 48.0, capsule.top + 12.0, 128.0, 26.0);
+    let tab_h = 26.0;
+    let tab_y = capsule.top + 12.0;
+    let gap = 6.0;
+    let w0 = 58.0;
+    let w1 = 104.0;
+    let w2 = 86.0;
+    let total_tabs_w = w0 + w1 + w2 + gap * 2.0;
+    let start_x = capsule.right - 16.0 - total_tabs_w;
+    let tab0 = RectF::from_xywh(start_x, tab_y, w0, tab_h);
+    let tab1 = RectF::from_xywh(tab0.right + gap, tab_y, w1, tab_h);
+    let tab2 = RectF::from_xywh(tab1.right + gap, tab_y, w2, tab_h);
+    SettingsHeaderLayout {
+        back_btn_rect,
+        title_rect,
+        tab_rects: [tab0, tab1, tab2],
+    }
+}
+
 /// 计算设置中心当前页各列表行矩形区域
 pub fn compute_settings_row_rects(capsule: RectF, visible_count: usize) -> Vec<RectF> {
     if capsule.height() < 120.0 {
         return Vec::new();
     }
     let mut rects = Vec::with_capacity(visible_count);
-    let mut cursor_y = capsule.top + 52.0;
+    let mut cursor_y = capsule.top + 56.0;
     for _ in 0..visible_count {
         if cursor_y + LIST_ROW_HEIGHT > capsule.bottom - 28.0 {
             break;
@@ -209,10 +241,23 @@ pub fn compute_frame_layout(
         RectF::from_xywh(pill_x, pill_y, pill_w, pill_h)
     });
 
+    let settings_btn_rect =
+        (capsule_width >= 300.0 && bar_bottom - capsule.top >= 36.0).then(|| {
+            RectF::from_xywh(
+                capsule.right - 44.0,
+                capsule.top + (SEARCH_BAR_HEIGHT - 28.0) * 0.5,
+                28.0,
+                28.0,
+            )
+        });
+    let text_right = settings_btn_rect
+        .map(|r| r.left - 8.0)
+        .unwrap_or(capsule.right - 24.0);
+
     let search_text_rect = RectF::new(
         text_left,
         capsule.top,
-        (capsule.right - 24.0).max(text_left + 16.0),
+        text_right.max(text_left + 16.0),
         bar_bottom,
     );
 
@@ -271,6 +316,7 @@ pub fn compute_frame_layout(
         corner_radius: clamped_radius,
         prefix_pill_rect,
         search_text_rect,
+        settings_btn_rect,
         mode_pill_rects,
         divider_y,
         row_rects,

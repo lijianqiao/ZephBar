@@ -1,23 +1,70 @@
-//! 原生设置中心模型、极简配置项列表与滚动窗口导航（Pure Safe Rust）
+//! 原生三分栏配置中心模型、热键按键录制状态与滚动窗口导航（Pure Safe Rust）
 //!
 //! 实现流程：
-//! 1. 遵循 Linear / 苹果备忘录极简准则：仅呈现必要设置开关、数据目录与服务操作行，零多余标语文案；
-//! 2. 支持 `Up`/`Down` 滑动窗口遍历全部设置项，`Enter`/`Click` 触发对应 `SettingsAction`；
-//! 3. 完整包含独立开发者高频诉求：全屏免打扰、常驻灵动岛、开机自启、`ZephIndexSvc` 安装/卸载、
-//!    目录安全迁移以及 Windows 凭据管理器 API Key 加密写入/清除（绝不明文显示密钥）。
+//! 1. 按「常规 · 快捷键与指令 · 引擎与服务」三个顶部分栏清晰归类全部配置项，保持 Linear 式克制排版；
+//! 2. 支持 `Up`/`Down`、鼠标滚轮翻页，`Left`/`Right`/`Tab` 或鼠标单击切换顶部分栏，`Enter`/`Click` 触发对应 `SettingsAction`；
+//! 3. 在「快捷键与指令」分栏支持点击进入组合键录制态、管理用户自定义 `/` 指令并速查全部内置 `/` 指令与面板热键。
 
 use crate::service::ServiceStateKind;
+use crate::storage::config::CustomCommandConfig;
 
 /// 设置面板单屏幕最多展示的行数
 pub const SETTINGS_VISIBLE_ROWS: usize = 6;
 
-/// 设置行可触发的原子操作
+/// 配置中心顶部分栏
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Shortcuts,
+    Engines,
+}
+
+/// 顶部分栏定义（顺序与界面胶囊渲染严格一致）
+pub const SETTINGS_TABS: &[(SettingsTab, &str)] = &[
+    (SettingsTab::General, "常规"),
+    (SettingsTab::Shortcuts, "快捷键与指令"),
+    (SettingsTab::Engines, "引擎与服务"),
+];
+
+impl SettingsTab {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Shortcuts => 1,
+            Self::Engines => 2,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::General),
+            1 => Some(Self::Shortcuts),
+            2 => Some(Self::Engines),
+            _ => None,
+        }
+    }
+}
+
+/// 当前正在录制按键的全局热键目标
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Toggle,
+    Clipboard,
+}
+
+/// 设置行可触发的原子操作
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     ToggleDnd,
     ToggleIslandPersistent,
     ToggleAutoStart,
     ToggleAutoPaste,
+    ToggleQuickNoteFormat,
+    CycleDefaultSearchEngine,
+    StartRecordHotkey(HotkeyTarget),
+    DeleteCustomCommand(String),
+    PrefillCommand(String),
     ToggleUsnService,
     RebuildLocalIndex,
     MigrateUserDir,
@@ -28,6 +75,7 @@ pub enum SettingsAction {
     ClearUnpinnedClipboard,
     OpenConfigFile,
     OpenScriptsDir,
+    InfoOnly,
 }
 
 /// 单行设置项展示模型
@@ -36,16 +84,22 @@ pub struct SettingsRow {
     pub title: String,
     pub subtitle: String,
     pub value_label: String,
+    pub highlight_value: bool,
     pub action: SettingsAction,
 }
 
 /// 组装设置界面所需的实时状态快照
 #[derive(Debug, Clone)]
 pub struct SettingsSnapshot {
+    pub hotkey: String,
+    pub clipboard_hotkey: String,
     pub dnd_enabled: bool,
     pub island_persistent: bool,
     pub auto_start: bool,
     pub auto_paste: bool,
+    pub quick_note_format: String,
+    pub default_search_url: String,
+    pub custom_commands: Vec<CustomCommandConfig>,
     pub active_backend: String,
     pub service_state: ServiceStateKind,
     pub user_data_dir: String,
@@ -57,124 +111,50 @@ pub struct SettingsSnapshot {
     pub translate_model: String,
 }
 
-/// 原生设置中心状态机
+/// 原生配置中心状态机
 #[derive(Debug, Default)]
 pub struct SettingsState {
+    pub active_tab: SettingsTab,
+    pub recording_hotkey: Option<HotkeyTarget>,
     pub rows: Vec<SettingsRow>,
     pub selected: usize,
     pub scroll_offset: usize,
 }
 
 impl SettingsState {
-    pub fn rebuild(&mut self, snap: &SettingsSnapshot) {
-        let svc_label = match snap.service_state {
-            ServiceStateKind::Running => "运行中 · 卸载",
-            ServiceStateKind::Stopped => "已安装 · 卸载",
-            ServiceStateKind::NotInstalled => "未安装 · 启用",
-        };
-        let portable_tag = if snap.is_portable {
-            "便携模式锁定"
-        } else {
-            "选择目录迁移"
-        };
+    /// 切换顶部分栏并刷新对应行列表
+    pub fn set_tab(&mut self, tab: SettingsTab, snap: &SettingsSnapshot) {
+        self.recording_hotkey = None;
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+        self.rebuild(snap);
+    }
 
-        self.rows = vec![
-            SettingsRow {
-                title: "全屏免打扰".to_string(),
-                subtitle: "游戏或全屏视频时自动注销热键并隐藏，绝不误触吞键".to_string(),
-                value_label: on_off(snap.dnd_enabled).to_string(),
-                action: SettingsAction::ToggleDnd,
-            },
-            SettingsRow {
-                title: "常驻顶栏灵动岛".to_string(),
-                subtitle: "桌面顶部显示 148×28 极窄玻璃微胶囊，全屏时自动隐藏".to_string(),
-                value_label: on_off(snap.island_persistent).to_string(),
-                action: SettingsAction::ToggleIslandPersistent,
-            },
-            SettingsRow {
-                title: "开机自动启动".to_string(),
-                subtitle: "通过 HKCU\\Run 注册当前用户自启，无需管理员权限".to_string(),
-                value_label: on_off(snap.auto_start).to_string(),
-                action: SettingsAction::ToggleAutoStart,
-            },
-            SettingsRow {
-                title: "剪贴板选中自动粘贴".to_string(),
-                subtitle: "写回剪贴板后归还焦点并模拟 Ctrl+V，受 UIPI 拦截时静默降级".to_string(),
-                value_label: on_off(snap.auto_paste).to_string(),
-                action: SettingsAction::ToggleAutoPaste,
-            },
-            SettingsRow {
-                title: "全盘极速索引服务 (ZephIndexSvc)".to_string(),
-                subtitle: format!("当前生效引擎：{}", snap.active_backend),
-                value_label: svc_label.to_string(),
-                action: SettingsAction::ToggleUsnService,
-            },
-            SettingsRow {
-                title: "重建本地全盘索引".to_string(),
-                subtitle: "低优先级重扫本地固定盘符并更新紧凑 mmap 索引".to_string(),
-                value_label: "立即重建".to_string(),
-                action: SettingsAction::RebuildLocalIndex,
-            },
-            SettingsRow {
-                title: "用户数据目录（配置 / 脚本 / 闪念）".to_string(),
-                subtitle: snap.user_data_dir.clone(),
-                value_label: portable_tag.to_string(),
-                action: SettingsAction::MigrateUserDir,
-            },
-            SettingsRow {
-                title: "本地缓存与索引目录（SQLite / 词典 / 图片）".to_string(),
-                subtitle: snap.cache_data_dir.clone(),
-                value_label: portable_tag.to_string(),
-                action: SettingsAction::MigrateCacheDir,
-            },
-            SettingsRow {
-                title: "在线翻译引擎模式".to_string(),
-                subtitle: "无 API Key 自动走免密公共翻译，配置后切换云端大模型 / DeepL".to_string(),
-                value_label: translate_mode_label(&snap.translate_mode).to_string(),
-                action: SettingsAction::CycleTranslateMode,
-            },
-            SettingsRow {
-                title: "在线翻译 API Key（从剪贴板导入）".to_string(),
-                subtitle: format!(
-                    "接口：{} · 模型：{}（加密存 Windows 凭据管理器）",
-                    snap.translate_provider, snap.translate_model
-                ),
-                value_label: if snap.has_api_key {
-                    "已加密保存 · 更新".into()
-                } else {
-                    "未配置 · 导入".into()
-                },
-                action: SettingsAction::SaveApiKeyFromClipboard,
-            },
-            SettingsRow {
-                title: "清除已保存的翻译 API Key".to_string(),
-                subtitle: "从 Windows 凭据管理器移除密钥".to_string(),
-                value_label: if snap.has_api_key {
-                    "清除密钥".into()
-                } else {
-                    "无密钥".into()
-                },
-                action: SettingsAction::DeleteApiKey,
-            },
-            SettingsRow {
-                title: "清空未置顶剪贴板历史".to_string(),
-                subtitle: "保留所有已置顶条目并同步删除过期缩略图文件".to_string(),
-                value_label: "立即清理".to_string(),
-                action: SettingsAction::ClearUnpinnedClipboard,
-            },
-            SettingsRow {
-                title: "打开配置文件 config.toml".to_string(),
-                subtitle: "修改后下次呼出热键即刻热重载生效".to_string(),
-                value_label: "打开文件".to_string(),
-                action: SettingsAction::OpenConfigFile,
-            },
-            SettingsRow {
-                title: "打开自定义脚本目录 scripts/".to_string(),
-                subtitle: "放入 .bat/.cmd/.ps1/.py/.exe 后呼出即可运行".to_string(),
-                value_label: "打开目录".to_string(),
-                action: SettingsAction::OpenScriptsDir,
-            },
-        ];
+    /// 按方向循环切换三个顶部分栏
+    pub fn cycle_tab(&mut self, delta: isize, snap: &SettingsSnapshot) {
+        let len = SETTINGS_TABS.len() as isize;
+        let cur = self.active_tab.index() as isize;
+        let next_idx = ((cur + delta) % len + len) % len;
+        if let Some(tab) = SettingsTab::from_index(next_idx as usize) {
+            self.set_tab(tab, snap);
+        }
+    }
+
+    /// 进入或退出全局热键录制状态
+    pub fn set_recording(&mut self, target: Option<HotkeyTarget>, snap: &SettingsSnapshot) {
+        self.recording_hotkey = target;
+        self.rebuild(snap);
+    }
+
+    pub fn rebuild(&mut self, snap: &SettingsSnapshot) {
+        self.rows = match self.active_tab {
+            SettingsTab::General => build_general_rows(snap),
+            SettingsTab::Shortcuts => build_shortcut_rows(snap, self.recording_hotkey),
+            SettingsTab::Engines => build_engine_rows(snap),
+        };
 
         if !self.rows.is_empty() {
             self.selected = self.selected.min(self.rows.len() - 1);
@@ -246,7 +226,7 @@ impl SettingsState {
     }
 
     pub fn selected_action(&self) -> Option<SettingsAction> {
-        self.rows.get(self.selected).map(|r| r.action)
+        self.rows.get(self.selected).map(|r| r.action.clone())
     }
 
     pub fn action_at_visible(&mut self, visible_idx: usize) -> Option<SettingsAction> {
@@ -254,7 +234,7 @@ impl SettingsState {
         if abs < self.rows.len() {
             self.selected = abs;
             self.sync_scroll();
-            Some(self.rows[abs].action)
+            Some(self.rows[abs].action.clone())
         } else {
             None
         }
@@ -269,6 +249,279 @@ impl SettingsState {
     }
 }
 
+fn build_general_rows(snap: &SettingsSnapshot) -> Vec<SettingsRow> {
+    let portable_tag = if snap.is_portable {
+        "便携模式锁定"
+    } else {
+        "选择目录迁移"
+    };
+    let note_fmt_label = if snap.quick_note_format.trim().eq_ignore_ascii_case("md") {
+        "Markdown (.md)"
+    } else {
+        "纯文本 (.txt)"
+    };
+    vec![
+        SettingsRow {
+            title: "开机自动启动".to_string(),
+            subtitle: "通过 HKCU\\Run 注册当前用户自启，无需管理员权限".to_string(),
+            value_label: on_off(snap.auto_start).to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleAutoStart,
+        },
+        SettingsRow {
+            title: "常驻顶栏灵动岛".to_string(),
+            subtitle: "桌面顶部显示 148×28 极窄玻璃微胶囊，全屏时自动隐藏".to_string(),
+            value_label: on_off(snap.island_persistent).to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleIslandPersistent,
+        },
+        SettingsRow {
+            title: "全屏免打扰".to_string(),
+            subtitle: "游戏或全屏视频时自动注销热键并隐藏，绝不误触吞键".to_string(),
+            value_label: on_off(snap.dnd_enabled).to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleDnd,
+        },
+        SettingsRow {
+            title: "剪贴板选中自动粘贴".to_string(),
+            subtitle: "写回剪贴板后归还焦点并模拟 Ctrl+V，受 UIPI 拦截时静默降级".to_string(),
+            value_label: on_off(snap.auto_paste).to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleAutoPaste,
+        },
+        SettingsRow {
+            title: "速记默认文件格式".to_string(),
+            subtitle: "默认纯文本 Inbox.txt（记事本秒开），支持切换 Markdown Inbox.md".to_string(),
+            value_label: note_fmt_label.to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleQuickNoteFormat,
+        },
+        SettingsRow {
+            title: "清空未置顶剪贴板历史".to_string(),
+            subtitle: "保留所有已置顶条目并同步删除过期缩略图文件".to_string(),
+            value_label: "立即清理".to_string(),
+            highlight_value: false,
+            action: SettingsAction::ClearUnpinnedClipboard,
+        },
+        SettingsRow {
+            title: "用户数据目录（配置 / 脚本 / 速记）".to_string(),
+            subtitle: snap.user_data_dir.clone(),
+            value_label: portable_tag.to_string(),
+            highlight_value: false,
+            action: SettingsAction::MigrateUserDir,
+        },
+        SettingsRow {
+            title: "本地缓存与索引目录（SQLite / 词典 / 图片）".to_string(),
+            subtitle: snap.cache_data_dir.clone(),
+            value_label: portable_tag.to_string(),
+            highlight_value: false,
+            action: SettingsAction::MigrateCacheDir,
+        },
+        SettingsRow {
+            title: "打开配置文件 config.toml".to_string(),
+            subtitle: "修改后下次呼出热键即刻热重载生效".to_string(),
+            value_label: "打开文件".to_string(),
+            highlight_value: false,
+            action: SettingsAction::OpenConfigFile,
+        },
+        SettingsRow {
+            title: "打开自定义脚本目录 scripts/".to_string(),
+            subtitle: "放入 .bat/.cmd/.ps1/.py/.exe 后呼出即可运行".to_string(),
+            value_label: "打开目录".to_string(),
+            highlight_value: false,
+            action: SettingsAction::OpenScriptsDir,
+        },
+    ]
+}
+
+fn build_shortcut_rows(
+    snap: &SettingsSnapshot,
+    recording: Option<HotkeyTarget>,
+) -> Vec<SettingsRow> {
+    let toggle_recording = recording == Some(HotkeyTarget::Toggle);
+    let clip_recording = recording == Some(HotkeyTarget::Clipboard);
+
+    let mut rows = vec![
+        SettingsRow {
+            title: "全局呼出热键".to_string(),
+            subtitle: if toggle_recording {
+                "请直接按下新的组合键（如 Alt+Space / Ctrl+Q），按 Esc 取消".to_string()
+            } else {
+                "点击或回车后直接按键录制，冲突时自动保留原热键".to_string()
+            },
+            value_label: if toggle_recording {
+                "请按键...".to_string()
+            } else {
+                format!("{} · 修改", snap.hotkey)
+            },
+            highlight_value: toggle_recording,
+            action: SettingsAction::StartRecordHotkey(HotkeyTarget::Toggle),
+        },
+        SettingsRow {
+            title: "剪贴板历史热键".to_string(),
+            subtitle: if clip_recording {
+                "请直接按下新的组合键（如 Ctrl+Shift+V），按 Esc 取消".to_string()
+            } else {
+                "随时直达隐私优先剪贴板历史流（支持文本/色块/图片）".to_string()
+            },
+            value_label: if clip_recording {
+                "请按键...".to_string()
+            } else {
+                format!("{} · 修改", snap.clipboard_hotkey)
+            },
+            highlight_value: clip_recording,
+            action: SettingsAction::StartRecordHotkey(HotkeyTarget::Clipboard),
+        },
+        SettingsRow {
+            title: "+ 新增自定义 / 快捷指令".to_string(),
+            subtitle: "示例：/add bing 必应 https://www.bing.com/search?q={q}".to_string(),
+            value_label: "去输入 /add".to_string(),
+            highlight_value: false,
+            action: SettingsAction::PrefillCommand("/add ".to_string()),
+        },
+    ];
+
+    for cmd in &snap.custom_commands {
+        rows.push(SettingsRow {
+            title: format!("/{} · {}", cmd.trigger, cmd.title),
+            subtitle: cmd.target.clone(),
+            value_label: "点击删除".to_string(),
+            highlight_value: false,
+            action: SettingsAction::DeleteCustomCommand(cmd.trigger.clone()),
+        });
+    }
+
+    // 面板内置操作快捷键与核心 `/` 指令速查表
+    let quick_refs: &[(&str, &str, &str, Option<&str>)] = &[
+        (
+            "面板快捷键 · 模式与设置",
+            "Ctrl+1~5 切换顶栏模式 · Ctrl+, 打开配置页 · Tab 展开二级菜单",
+            "快捷键",
+            None,
+        ),
+        (
+            "面板快捷键 · 编辑与识图",
+            "Ctrl+A 全选 · Ctrl+C/X/V 复制剪切粘贴 · 粘贴截图直接 OCR 翻译",
+            "快捷键",
+            None,
+        ),
+        (
+            "/ — 全部指令下拉菜单",
+            "在搜索框输入 / 查看所有内置指令、系统操作与自定义快捷指令",
+            "去体验",
+            Some("/"),
+        ),
+        (
+            "/f · /dir — 文件与文件夹精搜",
+            "按扩展名或目录精准筛选全盘文件（兼容 f / dir 前缀）",
+            "指令",
+            Some("/f "),
+        ),
+        (
+            "/tr · /ocr — 翻译与截图取字",
+            "中英互译、粘贴截图翻译，或用 /ocr 直接提取剪贴板截图文字",
+            "指令",
+            Some("/tr "),
+        ),
+        (
+            "/conv — 离线格式转换器",
+            "图片互转、图片↔PDF、调用本机 Office/WPS 静默导出 PDF",
+            "指令",
+            Some("/conv"),
+        ),
+        (
+            "/timer · /w · /port — 实用工具",
+            "灵动岛倒计时 (/timer 15m 泡茶)、窗口切换 (/w)、端口查杀 (/port 8080)",
+            "指令",
+            Some("/timer "),
+        ),
+        (
+            "/lock · /sleep · /mute · /ip",
+            "一键锁屏、睡眠、静音切换、查本机 IP、清空回收站与关机重启",
+            "系统",
+            Some("/"),
+        ),
+    ];
+
+    for &(title, subtitle, tag, prefill) in quick_refs {
+        rows.push(SettingsRow {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            value_label: tag.to_string(),
+            highlight_value: false,
+            action: match prefill {
+                Some(p) => SettingsAction::PrefillCommand(p.to_string()),
+                None => SettingsAction::InfoOnly,
+            },
+        });
+    }
+
+    rows
+}
+
+fn build_engine_rows(snap: &SettingsSnapshot) -> Vec<SettingsRow> {
+    let svc_label = match snap.service_state {
+        ServiceStateKind::Running => "运行中 · 卸载",
+        ServiceStateKind::Stopped => "已安装 · 卸载",
+        ServiceStateKind::NotInstalled => "未安装 · 启用",
+    };
+    vec![
+        SettingsRow {
+            title: "全盘极速索引服务 (ZephIndexSvc)".to_string(),
+            subtitle: format!("当前生效引擎：{}", snap.active_backend),
+            value_label: svc_label.to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleUsnService,
+        },
+        SettingsRow {
+            title: "重建本地全盘索引".to_string(),
+            subtitle: "低优先级重扫本地固定盘符并更新紧凑 mmap 索引".to_string(),
+            value_label: "立即重建".to_string(),
+            highlight_value: false,
+            action: SettingsAction::RebuildLocalIndex,
+        },
+        SettingsRow {
+            title: "默认网页搜索引擎".to_string(),
+            subtitle: format!("无本地结果时兜底跳转：{}", snap.default_search_url),
+            value_label: search_engine_label(&snap.default_search_url).to_string(),
+            highlight_value: false,
+            action: SettingsAction::CycleDefaultSearchEngine,
+        },
+        SettingsRow {
+            title: "在线翻译引擎模式".to_string(),
+            subtitle: "无 API Key 自动走免密公共翻译，配置后切换云端大模型 / DeepL".to_string(),
+            value_label: translate_mode_label(&snap.translate_mode).to_string(),
+            highlight_value: false,
+            action: SettingsAction::CycleTranslateMode,
+        },
+        SettingsRow {
+            title: "在线翻译 API Key（从剪贴板导入）".to_string(),
+            subtitle: format!(
+                "接口：{} · 模型：{}（加密存 Windows 凭据管理器）",
+                snap.translate_provider, snap.translate_model
+            ),
+            value_label: if snap.has_api_key {
+                "已加密保存 · 更新".into()
+            } else {
+                "未配置 · 导入".into()
+            },
+            highlight_value: false,
+            action: SettingsAction::SaveApiKeyFromClipboard,
+        },
+        SettingsRow {
+            title: "清除已保存的翻译 API Key".to_string(),
+            subtitle: "从 Windows 凭据管理器移除密钥".to_string(),
+            value_label: if snap.has_api_key {
+                "清除密钥".into()
+            } else {
+                "无密钥".into()
+            },
+            highlight_value: false,
+            action: SettingsAction::DeleteApiKey,
+        },
+    ]
+}
+
 const fn on_off(v: bool) -> &'static str {
     if v { "已开启" } else { "已关闭" }
 }
@@ -277,7 +530,20 @@ fn translate_mode_label(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "free" => "仅免费公共接口",
         "cloud" => "仅云端 API",
-        _ => "自动（云端优先 / 免费兜底）",
+        _ => "自动（云端优先）",
+    }
+}
+
+fn search_engine_label(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("google.com") {
+        "Google"
+    } else if lower.contains("baidu.com") {
+        "百度"
+    } else if lower.contains("bing.com") {
+        "必应 Bing"
+    } else {
+        "自定义引擎"
     }
 }
 
@@ -287,10 +553,19 @@ mod tests {
 
     fn sample_snapshot() -> SettingsSnapshot {
         SettingsSnapshot {
+            hotkey: "Alt+Space".into(),
+            clipboard_hotkey: "Ctrl+Shift+V".into(),
             dnd_enabled: true,
             island_persistent: false,
             auto_start: true,
             auto_paste: true,
+            quick_note_format: "txt".into(),
+            default_search_url: "https://www.bing.com/search?q={q}".into(),
+            custom_commands: vec![CustomCommandConfig {
+                trigger: "bing".into(),
+                title: "必应搜索".into(),
+                target: "https://www.bing.com/search?q={q}".into(),
+            }],
             active_backend: "内置普通权限全盘索引".into(),
             service_state: ServiceStateKind::NotInstalled,
             user_data_dir: r"C:\Users\demo\AppData\Roaming\ZephBar".into(),
@@ -304,12 +579,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_state_should_scroll_and_wrap_cleanly() {
+    fn settings_tabs_and_recording_should_work_cleanly() {
+        let snap = sample_snapshot();
         let mut s = SettingsState::default();
-        s.rebuild(&sample_snapshot());
-        assert_eq!(s.rows.len(), 14);
-        assert_eq!(s.selected, 0);
-        assert_eq!(s.scroll_offset, 0);
+        s.rebuild(&snap);
+        assert_eq!(s.active_tab, SettingsTab::General);
+        assert_eq!(s.rows.len(), 10);
 
         for _ in 0..8 {
             s.move_down();
@@ -320,10 +595,22 @@ mod tests {
         assert_eq!(vis.len(), SETTINGS_VISIBLE_ROWS);
         assert!(s.selected >= start && s.selected < start + vis.len());
 
-        // 回到第 0 项后再向上应回绕到末尾
-        s.selected = 0;
-        s.sync_scroll();
-        s.move_up();
-        assert_eq!(s.selected, s.rows.len() - 1);
+        // 切换到「快捷键与指令」分栏并进入热键录制态
+        s.cycle_tab(1, &snap);
+        assert_eq!(s.active_tab, SettingsTab::Shortcuts);
+        assert_eq!(s.selected, 0);
+        assert!(s.rows.iter().any(
+            |r| matches!(r.action, SettingsAction::DeleteCustomCommand(ref t) if t == "bing")
+        ));
+
+        s.set_recording(Some(HotkeyTarget::Toggle), &snap);
+        assert!(s.rows[0].highlight_value);
+        assert_eq!(s.rows[0].value_label, "请按键...");
+
+        // 切换到「引擎与服务」分栏
+        s.cycle_tab(1, &snap);
+        assert_eq!(s.active_tab, SettingsTab::Engines);
+        assert_eq!(s.recording_hotkey, None);
+        assert_eq!(s.rows.len(), 6);
     }
 }

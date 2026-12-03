@@ -76,8 +76,9 @@ use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
     IslandLayout, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF, TOAST_HEIGHT, TOAST_WIDTH,
     WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH, compute_frame_layout, compute_preview_body_rect,
-    compute_settings_row_rects,
+    compute_settings_header_layout, compute_settings_row_rects,
 };
+use crate::ui::settings::SETTINGS_TABS;
 use crate::ui::state::{IslandMode, IslandState};
 use crate::ui::theme::{ColorRgba, GlassTheme};
 
@@ -707,6 +708,55 @@ impl LiquidGlassRenderer {
                 None,
             );
 
+            // 右侧极简 1.5px 线性设置齿轮图标（点击或按 Ctrl+, 直达配置中心）
+            if let Some(gear_rect) = layout.settings_btn_rect {
+                let gcx = (gear_rect.left + gear_rect.right) * 0.5;
+                let gcy = (gear_rect.top + gear_rect.bottom) * 0.5;
+                dc.FillRoundedRectangle(
+                    &to_rounded_rect(gear_rect, 8.0),
+                    &self.brushes.pill_idle_bg,
+                );
+                // 齿轮外圈与内轴圆
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: gcx, y: gcy },
+                        radiusX: 5.2,
+                        radiusY: 5.2,
+                    },
+                    &self.brushes.text_secondary,
+                    1.5,
+                    None,
+                );
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: gcx, y: gcy },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &self.brushes.text_secondary,
+                    1.3,
+                    None,
+                );
+                // 6 枚等角齿轮外齿
+                for step in 0..6 {
+                    let angle = (step as f32) * core::f32::consts::FRAC_PI_3;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    dc.DrawLine(
+                        Vector2 {
+                            x: gcx + cos_a * 5.2,
+                            y: gcy + sin_a * 5.2,
+                        },
+                        Vector2 {
+                            x: gcx + cos_a * 7.6,
+                            y: gcy + sin_a * 7.6,
+                        },
+                        &self.brushes.text_secondary,
+                        1.6,
+                        None,
+                    );
+                }
+            }
+
             // 若已进入前缀胶囊模式，在放大镜右侧渲染轻量圆角胶囊
             if let (Some(pill_rect), Some(label)) = (layout.prefix_pill_rect, state.prefix_label())
             {
@@ -1211,7 +1261,7 @@ impl LiquidGlassRenderer {
         Ok(())
     }
 
-    /// 绘制原生极简设置中心面板（无多余标语文案，仅展示可操作条目与状态）
+    /// 绘制原生三分栏配置中心面板（常规 · 快捷键与指令 · 引擎与服务）
     unsafe fn draw_settings_panel(
         &self,
         dc: &ID2D1DeviceContext,
@@ -1225,40 +1275,66 @@ impl LiquidGlassRenderer {
 
         // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
-            let header_rect = RectF::new(
-                cap.left + 20.0,
-                cap.top + 10.0,
-                cap.right - 20.0,
-                cap.top + 42.0,
+            let hdr = compute_settings_header_layout(cap);
+            // 左上角返回搜索栏按钮
+            dc.FillRoundedRectangle(
+                &to_rounded_rect(hdr.back_btn_rect, 8.0),
+                &self.brushes.pill_idle_bg,
             );
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
-                "ZephBar 设置",
-                &self.fmt_title,
+                "←",
+                &self.fmt_action,
                 &self.brushes.text_primary,
-                header_rect,
+                hdr.back_btn_rect,
             )?;
+
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
-                &format!(
-                    "{}/{}",
-                    state.settings.selected + 1,
-                    state.settings.rows.len()
-                ),
-                &self.fmt_tag,
-                &self.brushes.text_secondary,
-                header_rect,
+                "配置中心",
+                &self.fmt_title,
+                &self.brushes.text_primary,
+                hdr.title_rect,
             )?;
+
+            // 顶部 3 枚极简分栏胶囊
+            for (idx, (&(tab, label), &tab_rect)) in
+                SETTINGS_TABS.iter().zip(hdr.tab_rects.iter()).enumerate()
+            {
+                let active = state.settings.active_tab == tab;
+                let rr = to_rounded_rect(tab_rect, 9.0);
+                if active {
+                    dc.FillRoundedRectangle(&rr, &self.brushes.pill_active_bg);
+                    dc.DrawRoundedRectangle(&rr, &self.brushes.pill_active_border, 0.9, None);
+                } else {
+                    dc.FillRoundedRectangle(&rr, &self.brushes.pill_idle_bg);
+                }
+                let text_brush = if active {
+                    &self.brushes.caret
+                } else {
+                    &self.brushes.text_secondary
+                };
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    label,
+                    &self.fmt_action,
+                    text_brush,
+                    tab_rect,
+                )?;
+                let _ = idx;
+            }
+
             dc.DrawLine(
                 Vector2 {
                     x: cap.left + 16.0,
-                    y: cap.top + 46.0,
+                    y: cap.top + 48.0,
                 },
                 Vector2 {
                     x: cap.right - 16.0,
-                    y: cap.top + 46.0,
+                    y: cap.top + 48.0,
                 },
                 &self.brushes.divider,
                 1.0,
@@ -1274,7 +1350,7 @@ impl LiquidGlassRenderer {
                     dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
                     dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 0.8, None);
                 }
-                let title_w = (row_rect.width() - 160.0).max(80.0);
+                let title_w = (row_rect.width() - 172.0).max(80.0);
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
@@ -1291,13 +1367,26 @@ impl LiquidGlassRenderer {
                     &self.brushes.text_secondary,
                     RectF::from_xywh(row_rect.left + 12.0, row_rect.top + 26.0, title_w, 18.0),
                 )?;
+                let val_rect =
+                    RectF::from_xywh(row_rect.right - 152.0, row_rect.top + 13.0, 140.0, 22.0);
+                if row.highlight_value {
+                    dc.FillRoundedRectangle(
+                        &to_rounded_rect(val_rect, 8.0),
+                        &self.brushes.confirm_bg,
+                    );
+                }
+                let val_brush = if row.highlight_value {
+                    &self.brushes.confirm_fg
+                } else {
+                    &self.brushes.caret
+                };
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
                     &row.value_label,
                     &self.fmt_tag,
-                    &self.brushes.caret,
-                    RectF::from_xywh(row_rect.right - 140.0, row_rect.top + 14.0, 128.0, 20.0),
+                    val_brush,
+                    val_rect,
                 )?;
             }
 
@@ -1322,10 +1411,15 @@ impl LiquidGlassRenderer {
                 cap.right - 20.0,
                 cap.bottom - 6.0,
             );
+            let footer_text = if state.settings.recording_hotkey.is_some() {
+                "正在录制热键 · 请按下新组合键 · Esc 取消"
+            } else {
+                "←→ / Tab 切分栏 · ↑↓ 选择 · Enter 切换或录制 · Esc 返回"
+            };
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
-                "↑↓ 选择 · Enter 切换或执行 · Esc 关闭",
+                footer_text,
                 &self.fmt_subtitle,
                 &self.brushes.text_secondary,
                 footer,
