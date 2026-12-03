@@ -1,9 +1,9 @@
 //! 系统托盘图标、轻量右键菜单与冲突气泡提示
 //!
 //! 实现流程：
-//! 1. 使用 `Shell_NotifyIconW` 注册常驻系统托盘图标（复用系统标准图标，零外部图片体积开销）；
-//! 2. 响应托盘左键单击唤出主搜索条、右键弹出极简原生菜单（唤出、测试微胶囊、全屏免打扰开关、退出）；
-//! 3. 当 `Alt + Space` 被其他软件占用时，通过 `NIF_INFO` 气泡清晰提示用户。
+//! 1. 使用 `Shell_NotifyIconW` 注册常驻系统托盘图标，按系统 DPI 加载内嵌于 `ZephBar.exe` PE 资源的自定义液态玻璃图标（测试或无资源环境下自动回退系统默认图标）；
+//! 2. 响应托盘左键单击唤出主搜索条、右键弹出极简原生菜单（唤出、设置、重建索引、打开目录、全屏免打扰、退出）；
+//! 3. 当 `Alt + Space` 被其他软件占用时，通过 `NIF_INFO` 气泡清晰提示用户，Drop 时成对注销图标并释放 `HICON` 句柄。
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
@@ -11,13 +11,14 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION,
+    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
 };
 use windows::core::PCWSTR;
 
 use crate::error::ZephResult;
+use crate::platform::load_embedded_app_icon;
 
 /// 托盘回调自定义消息
 pub const WM_APP_TRAY: u32 = 0x8000 + 0x20;
@@ -41,10 +42,11 @@ pub enum TrayAction {
     Exit,
 }
 
-/// 系统托盘图标守卫（Drop 时自动移除，防止残留幽灵图标）
+/// 系统托盘图标守卫（Drop 时自动移除并释放自有图标句柄，防止残留幽灵图标或资源泄漏）
 pub struct TrayIcon {
     hwnd: HWND,
     added: bool,
+    owned_icon: Option<HICON>,
 }
 
 impl TrayIcon {
@@ -53,13 +55,21 @@ impl TrayIcon {
         let mut nid = build_base_nid(hwnd);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        // SAFETY: 加载系统内置标准图标句柄，不引入外部文件或资源开销。
-        nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+        let owned_icon = load_embedded_app_icon(true);
+        nid.hIcon = match owned_icon {
+            Some(icon) => icon,
+            // SAFETY: 仅在未嵌入 PE 资源的测试环境中回退系统内置标准图标。
+            None => unsafe { LoadIconW(None, IDI_APPLICATION)? },
+        };
         write_wide_slice(&mut nid.szTip, "ZephBar (闪念) — Alt + Space 呼出");
 
         // SAFETY: nid.cbSize 与各字段均已完整初始化。
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
-        Ok(Self { hwnd, added: ok })
+        Ok(Self {
+            hwnd,
+            added: ok,
+            owned_icon,
+        })
     }
 
     /// 弹出系统托盘气泡提示（例如热键冲突提醒）
@@ -182,6 +192,12 @@ impl Drop for TrayIcon {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
             self.added = false;
+        }
+        if let Some(icon) = self.owned_icon.take() {
+            // SAFETY: owned_icon 由 LoadImageW 独立实例化，注销托盘后立即释放防止 GDI 句柄泄漏。
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
         }
     }
 }

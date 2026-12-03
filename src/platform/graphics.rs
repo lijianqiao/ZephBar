@@ -1848,20 +1848,13 @@ mod tests {
 
     #[test]
     fn backdrop_blur_effect_factory_should_succeed_on_win11() {
-        if !is_windows_11_or_newer() {
-            return;
-        }
         // SAFETY: 测试线程独立初始化 COM STA。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let _com = TestComGuard;
-        let _dq = init_dispatcher_queue().expect("dispatcher queue");
-        let compositor = Compositor::new().expect("compositor");
-        let res = create_backdrop_layer(&compositor, 640.0, 58.0, 24.0);
-        assert!(res.is_ok(), "create_backdrop_layer failed: {:?}", res.err());
 
-        // 验证 Direct2D 1.1 主题画刷池可在同设备上下文中成功预创建
+        // 1. 验证 Direct2D 1.1 主题画刷池可在硬件/WARP 设备上成功预创建（无头 CI 与真机均可运行）
         let d3d = create_d3d11_device().expect("d3d11");
         let dxgi: IDXGIDevice = d3d.cast().expect("dxgi");
         // SAFETY: 测试线程中创建临时单线程 D2D1 工厂与设备验证画刷池。
@@ -1872,5 +1865,14 @@ mod tests {
         };
         let theme = GlassTheme::win11_liquid_glass();
         assert!(CachedBrushes::create(&d2d_device, &theme).is_ok());
+
+        // 2. Win11 桌面环境下验证 HostBackdropBrush + GaussianBlur 合成管线（无桌面会话的无头 CI 环境自动跳过）
+        if !is_windows_11_or_newer() || std::env::var_os("CI").is_some() {
+            return;
+        }
+        let _dq = init_dispatcher_queue().expect("dispatcher queue");
+        let compositor = Compositor::new().expect("compositor");
+        let res = create_backdrop_layer(&compositor, 640.0, 58.0, 24.0);
+        assert!(res.is_ok(), "create_backdrop_layer failed: {:?}", res.err());
     }
 }

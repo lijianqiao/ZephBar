@@ -23,9 +23,39 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::core::{s, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON,
+};
+use windows::core::{PCWSTR, s, w};
 
 use crate::error::{ZephError, ZephResult};
+
+/// 嵌入在 `ZephBar.exe` PE 资源中的主图标 ID（与 `assets/zephbar.rc` 一致）
+pub const APP_ICON_RESOURCE_ID: usize = 1;
+
+/// 按当前系统 DPI 指标从 `ZephBar.exe` 内嵌资源加载应用图标（调用方负责在适当时机释放 `HICON`）
+pub fn load_embedded_app_icon(small: bool) -> Option<HICON> {
+    // SAFETY: GetModuleHandleW(None) 返回当前进程模块；LoadImageW 从只读 PE 资源段按像素尺寸实例化独立 HICON。
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let (cx, cy) = if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        };
+        let handle = LoadImageW(
+            Some(module.into()),
+            PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        (!handle.0.is_null()).then_some(HICON(handle.0))
+    }
+}
 
 /// 单实例全局命名互斥锁守卫（Drop 时释放句柄）
 pub struct SingleInstanceGuard {

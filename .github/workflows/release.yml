@@ -1,0 +1,149 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.1.0). Leave empty to use Cargo.toml version."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 (Installer + Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag.TrimStart('v')
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart('v')
+            $tag = "v$ver"
+          } else {
+            $cargoToml = Get-Content -Path Cargo.toml -Raw
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = '0.1.0'
+            }
+            $tag = "v$ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release version: $ver (tag: $tag)"
+
+      - name: Format, Clippy & Release Unit Tests
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build ZephBar.exe (Release)
+        shell: pwsh
+        run: |
+          cargo build --release
+          $exe = Get-Item .\target\release\ZephBar.exe
+          Write-Host ("Built ZephBar.exe: {0:N0} bytes ({1:N2} MB)" -f $exe.Length, ($exe.Length / 1MB))
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $stage = ".\dist\portable_stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item .\target\release\ZephBar.exe $stage\
+          New-Item -ItemType File -Force -Path "$stage\portable" | Out-Null
+          foreach ($doc in @('README.md', 'README_zh.md', 'LICENSE')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc $stage\
+            }
+          }
+          $zipPath = ".\dist\ZephBar-v$env:APP_VERSION-windows-x64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force $stage
+          Write-Host "Created portable archive: $zipPath"
+
+      - name: Package Inno Setup Installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            }
+          }
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DSourceExe=..\target\release\ZephBar.exe" "installer\ZephBar.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $files = @(
+            ".\dist\ZephBar-v$env:APP_VERSION-windows-x64-setup.exe",
+            ".\dist\ZephBar-v$env:APP_VERSION-windows-x64-portable.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            "$h  $name"
+          }
+          Set-Content -Path ".\dist\SHA256SUMS.txt" -Value $lines -Encoding ASCII
+          Get-Content ".\dist\SHA256SUMS.txt"
+
+      - name: Upload Build Artifacts (always available for inspection)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZephBar-v${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+            dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (on v* tag push)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ZephBar ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+            dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt

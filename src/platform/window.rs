@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::error::ZephResult;
+use crate::platform::load_embedded_app_icon;
 use crate::ui::layout::{
     PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT,
     WINDOW_LOGICAL_WIDTH,
@@ -79,11 +80,15 @@ pub fn create_main_window(
     // SAFETY: 在当前进程注册唯一窗口类并创建无边框置顶 DirectComposition 宿主窗。
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let app_icon_lg = load_embedded_app_icon(false).unwrap_or_default();
+        let app_icon_sm = load_embedded_app_icon(true).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
+            hIcon: app_icon_lg,
+            hIconSm: app_icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: MAIN_CLASS_NAME,
             ..Default::default()

@@ -1,0 +1,47 @@
+// ZephBar Windows PE 图标与版本信息资源脚本（由 build.rs 经 Windows SDK rc.exe 编译嵌入）
+#pragma code_page(65001)
+
+#ifndef ZEPH_VER_MAJOR
+#define ZEPH_VER_MAJOR 0
+#endif
+#ifndef ZEPH_VER_MINOR
+#define ZEPH_VER_MINOR 1
+#endif
+#ifndef ZEPH_VER_PATCH
+#define ZEPH_VER_PATCH 0
+#endif
+#ifndef ZEPH_VER_STR
+#define ZEPH_VER_STR "0.1.0"
+#endif
+
+// 主应用图标（资源 ID = 1：资源管理器、任务管理器、快捷方式及运行期托盘统一加载）
+1 ICON "zephbar.ico"
+
+1 VERSIONINFO
+FILEVERSION     ZEPH_VER_MAJOR,ZEPH_VER_MINOR,ZEPH_VER_PATCH,0
+PRODUCTVERSION  ZEPH_VER_MAJOR,ZEPH_VER_MINOR,ZEPH_VER_PATCH,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "ZephBar"
+            VALUE "FileDescription",  "ZephBar (闪念) — Native Liquid Glass Launcher for Windows"
+            VALUE "FileVersion",      ZEPH_VER_STR
+            VALUE "InternalName",     "ZephBar.exe"
+            VALUE "LegalCopyright",   "Copyright (c) ZephBar Contributors (MIT License)"
+            VALUE "OriginalFilename", "ZephBar.exe"
+            VALUE "ProductName",      "ZephBar"
+            VALUE "ProductVersion",   ZEPH_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

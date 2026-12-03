@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- 浅白液态玻璃底面渐层（呼应 ZephBar Win11 浅白玻璃主题） -->
+    <linearGradient id="glass-bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F2F7FF"/>
+      <stop offset="100%" stop-color="#DCEBFF"/>
+    </linearGradient>
+
+    <!-- 顶部环境光高光内晕 -->
+    <linearGradient id="top-sheen" x1="256" y1="28" x2="256" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 冰蓝 1px 玻璃高光描边（兼顾浅色与深色 Windows 任务栏高辨识度） -->
+    <linearGradient id="glass-border" x1="80" y1="28" x2="432" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B9D5FF"/>
+      <stop offset="48%" stop-color="#7EB1FF"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+
+    <!-- 电光蓝闪念微风 Z 渐层 -->
+    <linearGradient id="zeph-blue" x1="128" y1="142" x2="392" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="42%" stop-color="#1A6CF5"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+
+    <!-- 闪念星芒亮青蓝渐层 -->
+    <linearGradient id="spark-grad" x1="358" y1="108" x2="424" y2="174" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1A6CF5"/>
+    </linearGradient>
+
+    <!-- 柔和蓝色环境光晕 -->
+    <radialGradient id="center-glow" cx="50%" cy="54%" r="44%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#38BDF8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 主体 Z 轻投影 -->
+    <filter id="z-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#1A6CF5" flood-opacity="0.26"/>
+    </filter>
+
+    <!-- 玻璃圆角方标裁切 -->
+    <clipPath id="squircle-clip">
+      <rect x="28" y="28" width="456" height="456" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <!-- 1. 浅白液态玻璃圆角方标底面 -->
+  <rect x="28" y="28" width="456" height="456" rx="112" fill="url(#glass-bg)"/>
+
+  <!-- 2. 内部液态光晕与顶部玻璃折射高光 -->
+  <g clip-path="url(#squircle-clip)">
+    <circle cx="256" cy="276" r="196" fill="url(#center-glow)"/>
+    <ellipse cx="256" cy="72" rx="230" ry="118" fill="url(#top-sheen)"/>
+    <!-- 底部柔和冷蓝反光带 -->
+    <ellipse cx="256" cy="482" rx="188" ry="54" fill="#60A5FA" fill-opacity="0.16"/>
+  </g>
+
+  <!-- 3. 内侧纯白玻璃高光线 + 外侧清晰冰蓝边界 -->
+  <rect x="38" y="38" width="436" height="436" rx="102" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="6"/>
+  <rect x="28" y="28" width="456" height="456" rx="112" stroke="url(#glass-border)" stroke-width="12"/>
+
+  <!-- 4. 顶部极简灵动岛微胶囊（呼应 ZephBar 顶部灵动岛形态） -->
+  <rect x="192" y="76" width="128" height="22" rx="11" fill="#1A6CF5" fill-opacity="0.16" stroke="#1A6CF5" stroke-opacity="0.30" stroke-width="3"/>
+  <circle cx="212" cy="87" r="5" fill="#18B86C"/>
+
+  <!-- 5. 电光蓝闪念微风 Z 主图形（厚实圆润几何切角，16px 小尺寸下同样锐利清晰） -->
+  <g filter="url(#z-shadow)">
+    <path
+      d="M142 162 H360 C376 162 384 180 374 193 L226 336 H368 C383 336 394 347 394 362 C394 377 383 388 368 388 H152 C136 388 128 370 138 357 L286 214 H142 C127 214 116 203 116 188 C116 173 127 162 142 162 Z"
+      fill="url(#zeph-blue)"
+    />
+    <!-- Z 上沿极细微光高光条，增强玻璃通透立体感 -->
+    <path
+      d="M148 174 H348"
+      stroke="#FFFFFF"
+      stroke-opacity="0.48"
+      stroke-width="6"
+      stroke-linecap="round"
+    />
+  </g>
+
+  <!-- 6. 右上角闪念星芒（四芒星光，寓意灵感一闪） -->
+  <path
+    d="M388 104 C390 124 396 130 416 132 C396 134 390 140 388 160 C386 140 380 134 360 132 C380 130 386 124 388 104 Z"
+    fill="url(#spark-grad)"
+  />
+</svg>
