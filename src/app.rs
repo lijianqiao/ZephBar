@@ -75,7 +75,7 @@ use crate::platform::window::{
     pick_folder_dialog, position_main_on_cursor_monitor, show_and_focus,
 };
 use crate::service::{ServiceStateKind, query_service_status, request_elevated_service_action};
-use crate::storage::config::{AppConfig, ConfigStore};
+use crate::storage::config::{AppConfig, ConfigStore, CustomCommandConfig};
 use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
 use crate::storage::paths::{AppPaths, BootstrapConfig, migrate_directory, write_bootstrap_atomic};
 use crate::ui::layout::{
@@ -168,6 +168,8 @@ enum IoResult {
 struct SharedSearchData {
     apps: RwLock<Arc<[AppEntry]>>,
     scripts: RwLock<Arc<[ScriptEntry]>>,
+    custom_commands: RwLock<Arc<[CustomCommandConfig]>>,
+    default_search_url: RwLock<String>,
     clipboard: RwLock<Arc<[ClipRecord]>>,
     recent_notes: RwLock<Arc<[QuickNoteEntry]>>,
     offline_dict: RwLock<Option<Arc<OfflineDictionary>>>,
@@ -346,11 +348,21 @@ impl AppContext {
         self.set_timer(TIMER_CARET, 530);
     }
 
+    fn sync_shared_config_views(&self, cfg: &AppConfig) {
+        if let Ok(mut guard) = self.shared.custom_commands.write() {
+            *guard = Arc::from(cfg.custom_commands.clone());
+        }
+        if let Ok(mut guard) = self.shared.default_search_url.write() {
+            *guard = cfg.default_search_url.clone();
+        }
+    }
+
     fn apply_config_hot_reload(&mut self, cfg: &AppConfig) {
         self.state.dnd_enabled = cfg.dnd_enabled;
         self.shared
             .files
             .update_excludes(cfg.index_exclude_dirs.clone());
+        self.sync_shared_config_views(cfg);
         self.rates = RateTable::load_or_default(&self.paths.rates_cache_file());
         if let Some(hk) = &mut self.hotkey {
             let _ = hk.update_toggle_hotkey(&cfg.hotkey);
@@ -670,6 +682,7 @@ impl AppContext {
                     )
                 };
                 cfg.default_search_url = next_url.to_string();
+                self.sync_shared_config_views(&cfg);
                 let _ = self.config_store.update(cfg);
                 toast_msg = Some(tip.to_string());
             }
@@ -688,6 +701,7 @@ impl AppContext {
                 cfg.custom_commands
                     .retain(|c| !c.trigger.eq_ignore_ascii_case(&trigger));
                 if cfg.custom_commands.len() != before {
+                    self.sync_shared_config_views(&cfg);
                     let _ = self.config_store.update(cfg);
                     toast_msg = Some(format!("已删除自定义指令 /{trigger}"));
                 }
@@ -986,6 +1000,40 @@ impl AppContext {
                 }
                 let _ = open_path(&target, false);
             }
+            ItemAction::ClearUnpinnedClipboard => {
+                if let Ok(imgs) = self.db.clear_unpinned_clipboard() {
+                    for p in imgs {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.refresh_clipboard_snapshot();
+                    self.show_toast("已清空未置顶剪贴板历史");
+                }
+            }
+            ItemAction::SaveCustomCommand(new_cmd) => {
+                let trigger = new_cmd.trigger.clone();
+                let mut cfg = self.config_store.get().clone();
+                cfg.custom_commands
+                    .retain(|c| !c.trigger.eq_ignore_ascii_case(&trigger));
+                cfg.custom_commands.push(new_cmd);
+                self.sync_shared_config_views(&cfg);
+                if self.config_store.update(cfg).is_ok() {
+                    self.show_toast(&format!("已保存自定义指令 /{trigger}"));
+                } else {
+                    self.show_toast("保存自定义指令失败");
+                }
+            }
+            ItemAction::DeleteCustomCommand(trigger) => {
+                let mut cfg = self.config_store.get().clone();
+                let before = cfg.custom_commands.len();
+                cfg.custom_commands
+                    .retain(|c| !c.trigger.eq_ignore_ascii_case(&trigger));
+                if cfg.custom_commands.len() != before {
+                    self.sync_shared_config_views(&cfg);
+                    let _ = self.config_store.update(cfg);
+                    self.show_toast(&format!("已删除自定义指令 /{trigger}"));
+                }
+            }
+            ItemAction::SwitchMode { .. } | ItemAction::PrefillInput(_) => {}
         }
     }
 
@@ -1050,6 +1098,22 @@ impl AppContext {
                 self.render_now();
                 self.start_anim_timer();
             }
+            SubActionKind::DeleteCustomCommand(trigger) => {
+                let mut cfg = self.config_store.get().clone();
+                let before = cfg.custom_commands.len();
+                cfg.custom_commands
+                    .retain(|c| !c.trigger.eq_ignore_ascii_case(&trigger));
+                if cfg.custom_commands.len() != before {
+                    self.sync_shared_config_views(&cfg);
+                    let _ = self.config_store.update(cfg);
+                    self.show_toast(&format!("已删除自定义指令 /{trigger}"));
+                    if self.state.is_visible() {
+                        let effect = self.state.on_query_changed();
+                        self.apply_effect(effect);
+                    }
+                }
+            }
+            SubActionKind::PrefillInput(_) => {}
         }
     }
 
@@ -1704,6 +1768,8 @@ pub fn run() -> ZephResult<()> {
     let shared = Arc::new(SharedSearchData {
         apps: RwLock::new(Arc::from(Vec::new())),
         scripts: RwLock::new(Arc::from(scan_scripts(&paths.scripts_dir()))),
+        custom_commands: RwLock::new(Arc::from(config_store.get().custom_commands.clone())),
+        default_search_url: RwLock::new(config_store.get().default_search_url.clone()),
         clipboard: RwLock::new(Arc::from(initial_clips)),
         recent_notes: RwLock::new(Arc::from(initial_notes)),
         offline_dict: RwLock::new(None),
@@ -1798,6 +1864,16 @@ pub fn run() -> ZephResult<()> {
                     .read()
                     .map(|g| Arc::clone(&*g))
                     .unwrap_or_else(|_| Arc::from(Vec::new()));
+                let custom_cmds_snap: Arc<[CustomCommandConfig]> = worker_shared
+                    .custom_commands
+                    .read()
+                    .map(|g| Arc::clone(&*g))
+                    .unwrap_or_else(|_| Arc::from(Vec::new()));
+                let default_search_snap: String = worker_shared
+                    .default_search_url
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "https://www.bing.com/search?q={q}".to_string());
                 let clips_snap: Arc<[ClipRecord]> = worker_shared
                     .clipboard
                     .read()
@@ -1837,6 +1913,8 @@ pub fn run() -> ZephResult<()> {
                 let search_ctx = SearchContext {
                     apps: &apps_snap,
                     scripts: &scripts_snap,
+                    custom_commands: &custom_cmds_snap,
+                    default_search_url: &default_search_snap,
                     files: Some(&worker_shared.files),
                     clipboard_items: &clips_snap,
                     recent_notes: &notes_snap,

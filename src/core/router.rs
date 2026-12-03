@@ -12,11 +12,13 @@ use std::sync::Arc;
 use crate::core::apps::{AppEntry, AppLaunchTarget};
 use crate::core::calc::{RateTable, evaluate_calc_mode_items, evaluate_query};
 use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
+use crate::core::commands::{build_web_fallback_item, query_slash_commands};
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::{PreparedQuery, fuzzy_match_precomputed, fuzzy_match_score};
 use crate::core::quick_note::QuickNoteEntry;
 use crate::core::scripts::{ScriptEntry, ScriptMode};
 use crate::core::translate::OfflineDictionary;
+use crate::storage::config::CustomCommandConfig;
 use crate::storage::db::{ClipKind, ClipRecord};
 use crate::ui::theme::ColorRgba;
 
@@ -110,6 +112,18 @@ pub enum ItemAction {
     TriggerRebuildIndex,
     OpenUserDataDir,
     OpenQuickNoteFile,
+    ClearUnpinnedClipboard,
+    /// 从 `/` 指令菜单切入目标搜索模式并带入初始查询词（不隐藏窗口）
+    SwitchMode {
+        mode: SearchMode,
+        query: String,
+    },
+    /// 向搜索框预填文本以便用户继续输入参数（如 `/add `、`/bing `，不隐藏窗口）
+    PrefillInput(String),
+    /// 新增或更新用户自定义 `/` 指令
+    SaveCustomCommand(CustomCommandConfig),
+    /// 删除用户自定义 `/` 指令
+    DeleteCustomCommand(String),
 }
 
 /// 选中条目的二级动作（按 Tab / Ctrl+Enter 展开）
@@ -129,6 +143,8 @@ pub enum SubActionKind {
     DeleteClipboard(i64),
     ClearUnpinnedClipboard,
     ShowPreview { title: String, text: String },
+    PrefillInput(String),
+    DeleteCustomCommand(String),
 }
 
 /// 统一呈现在灵动岛候选列表中的搜索结果
@@ -171,6 +187,8 @@ pub fn parse_prefix(raw: &str) -> Option<(SearchMode, &str)> {
 pub struct SearchContext<'a> {
     pub apps: &'a [AppEntry],
     pub scripts: &'a [ScriptEntry],
+    pub custom_commands: &'a [CustomCommandConfig],
+    pub default_search_url: &'a str,
     pub files: Option<&'a Arc<TieredFileSearch>>,
     pub clipboard_items: &'a [ClipRecord],
     pub recent_notes: &'a [QuickNoteEntry],
@@ -269,6 +287,20 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
     if trimmed.is_empty() {
         return FastSearchResult {
             items: build_recent_context_items(ctx.recent_context, ctx.offline_dict),
+            need_file_supplement: false,
+        };
+    }
+
+    // `/` 斜杠指令下拉菜单：即时列出所有内置与自定义指令（零文件扫描阻塞）
+    if trimmed.starts_with('/') {
+        return FastSearchResult {
+            items: query_slash_commands(
+                trimmed,
+                ctx.custom_commands,
+                ctx.scripts,
+                ctx.frecency,
+                ctx.limit,
+            ),
             need_file_supplement: false,
         };
     }
@@ -376,6 +408,11 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
                 }],
             });
         }
+    }
+
+    // 6. 网页搜索兜底（非纯数学表达式时以低优先级置于末尾，无本地命中时自动成为第 1 项）
+    if !has_calc_hit && !ctx.default_search_url.trim().is_empty() {
+        results.push(build_web_fallback_item(trimmed, ctx.default_search_url));
     }
 
     results.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
@@ -1050,6 +1087,8 @@ mod tests {
         SearchContext {
             apps,
             scripts: &[],
+            custom_commands: &[],
+            default_search_url: "https://www.bing.com/search?q={q}",
             files: None,
             clipboard_items: &[],
             recent_notes: &[],

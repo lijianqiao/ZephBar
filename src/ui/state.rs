@@ -514,6 +514,29 @@ impl IslandState {
     pub fn on_key_tab(&mut self) -> UiEffect {
         self.pending_confirm = None;
         match self.mode {
+            IslandMode::ExpandedList if self.input.text().trim_start().starts_with('/') => {
+                if let Some(item) = self.results.get(self.selected_index).cloned() {
+                    if let ItemAction::PrefillInput(prefill) = item.action {
+                        return self.apply_prefill(&prefill);
+                    }
+                    if let Some(prefill) = item.sub_actions.iter().find_map(|s| {
+                        if let SubActionKind::PrefillInput(p) = &s.action {
+                            Some(p.clone())
+                        } else {
+                            None
+                        }
+                    }) {
+                        return self.apply_prefill(&prefill);
+                    }
+                }
+                if !self.active_sub_actions().is_empty() {
+                    self.selected_action = 0;
+                    self.mode = IslandMode::SubMenu;
+                    self.sync_spring_targets();
+                    return UiEffect::Redraw;
+                }
+                UiEffect::None
+            }
             IslandMode::ExpandedList
                 if !self.input.text().is_empty() && !self.active_sub_actions().is_empty() =>
             {
@@ -530,6 +553,14 @@ impl IslandState {
             IslandMode::ExpandedBar | IslandMode::ExpandedList => self.cycle_mode_bar(1),
             _ => UiEffect::None,
         }
+    }
+
+    fn apply_prefill(&mut self, text: &str) -> UiEffect {
+        self.mode = IslandMode::ExpandedBar;
+        self.search_mode = SearchMode::Global;
+        self.input.clear();
+        self.input.insert_str(text);
+        self.on_query_changed()
     }
 
     pub fn on_key_enter(&mut self) -> UiEffect {
@@ -581,6 +612,23 @@ impl IslandState {
                     return UiEffect::None;
                 };
                 match &item.action {
+                    ItemAction::SwitchMode { mode, query } => {
+                        let next_mode = *mode;
+                        let next_query = query.clone();
+                        self.mode = IslandMode::ExpandedBar;
+                        self.search_mode = next_mode;
+                        self.input.clear();
+                        if !next_query.is_empty() {
+                            self.input.insert_str(&next_query);
+                        }
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        return self.on_query_changed();
+                    }
+                    ItemAction::PrefillInput(text) => {
+                        let next = text.clone();
+                        return self.apply_prefill(&next);
+                    }
                     ItemAction::RunScript {
                         title,
                         confirm: true,
@@ -626,11 +674,15 @@ impl IslandState {
                     self.show_inline_preview(title, text);
                     return UiEffect::Redraw;
                 }
+                if let SubActionKind::PrefillInput(text) = sub.action {
+                    return self.apply_prefill(&text);
+                }
                 let refresh_only = matches!(
                     sub.action,
                     SubActionKind::TogglePinClipboard(_)
                         | SubActionKind::DeleteClipboard(_)
                         | SubActionKind::ClearUnpinnedClipboard
+                        | SubActionKind::DeleteCustomCommand(_)
                 );
                 if !refresh_only {
                     self.hide();

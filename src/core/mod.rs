@@ -7,6 +7,7 @@
 pub mod apps;
 pub mod calc;
 pub mod clipboard_mgr;
+pub mod commands;
 pub mod files;
 pub mod fuzzy;
 pub mod quick_note;
