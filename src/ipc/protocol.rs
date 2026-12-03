@@ -197,7 +197,10 @@ impl IpcResponse {
                 if payload.len() < 9 {
                     return Err(ZephError::Init("PING 响应过短".to_string()));
                 }
-                let indexed_count = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let Some(&cnt_bytes) = payload.first_chunk::<8>() else {
+                    return Err(ZephError::Init("PING 响应解析失败".to_string()));
+                };
+                let indexed_count = u64::from_le_bytes(cnt_bytes);
                 let ready = payload[8] != 0;
                 Ok(Self::Pong {
                     indexed_count,
@@ -205,21 +208,24 @@ impl IpcResponse {
                 })
             }
             OP_STATS => {
-                if payload.len() < 12 {
+                let (Some(&cnt_bytes), Some(&drv_bytes)) = (
+                    payload.first_chunk::<8>(),
+                    payload.get(8..12).and_then(|s| s.first_chunk::<4>()),
+                ) else {
                     return Err(ZephError::Init("STATS 响应过短".to_string()));
-                }
-                let indexed_count = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                let drive_count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                };
+                let indexed_count = u64::from_le_bytes(cnt_bytes);
+                let drive_count = u32::from_le_bytes(drv_bytes);
                 Ok(Self::Stats {
                     indexed_count,
                     drive_count,
                 })
             }
             OP_QUERY => {
-                if payload.len() < 4 {
+                let Some(&cnt_bytes) = payload.first_chunk::<4>() else {
                     return Err(ZephError::Init("QUERY 响应过短".to_string()));
-                }
-                let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                };
+                let count = u32::from_le_bytes(cnt_bytes) as usize;
                 let mut pos = 4usize;
                 let mut hits = Vec::with_capacity(count.min(256));
                 for _ in 0..count {
@@ -227,8 +233,13 @@ impl IpcResponse {
                         break;
                     }
                     let is_dir = payload[pos] != 0;
-                    let mtime_sec =
-                        u32::from_le_bytes(payload[pos + 1..pos + 5].try_into().unwrap());
+                    let Some(&mtime_bytes) = payload
+                        .get(pos + 1..pos + 5)
+                        .and_then(|s| s.first_chunk::<4>())
+                    else {
+                        break;
+                    };
+                    let mtime_sec = u32::from_le_bytes(mtime_bytes);
                     let n_len = u16::from_le_bytes([payload[pos + 5], payload[pos + 6]]) as usize;
                     pos += 7;
                     if pos + n_len + 2 > payload.len() {

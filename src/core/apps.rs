@@ -319,6 +319,7 @@ unsafe fn pidl_display_name(
     flags: windows::Win32::UI::Shell::SHGDNF,
 ) -> Option<String> {
     let mut strret = STRRET::default();
+    // SAFETY: 调用方已保证 folder 与刚由 EnumObjects.Next 产出的非空 pidl 有效，StrRetToBufW 写入栈上 512 宽字符数组并自动释放 STRRET 内部缓冲。
     unsafe {
         folder.GetDisplayNameOf(pidl, flags, &raw mut strret).ok()?;
         let mut buf = [0u16; 512];

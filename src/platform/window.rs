@@ -321,6 +321,7 @@ unsafe extern "system" fn pill_wnd_proc(
         }
         return LRESULT(0);
     }
+    // SAFETY: 其余窗口消息交由系统默认窗口过程处理。
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 

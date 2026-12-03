@@ -14,12 +14,19 @@ use windows::core::{HSTRING, PWSTR, w};
 use crate::error::{ZephError, ZephResult};
 
 const TARGET_TRANSLATE_KEY: &str = "ZephBar/TranslateApiKey";
+/// Windows Generic Credential Blob 最大字节上限（CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512）
+const MAX_CREDENTIAL_BLOB_BYTES: usize = 2560;
 
 /// 保存或清空在线翻译 API Key（传入空串等同删除）
 pub fn save_translate_api_key(secret: &str) -> ZephResult<()> {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
         return delete_translate_api_key();
+    }
+    if trimmed.len() > MAX_CREDENTIAL_BLOB_BYTES {
+        return Err(ZephError::Init(
+            "密钥长度超出系统凭据管理器上限（2560 字节）".to_string(),
+        ));
     }
 
     let target = HSTRING::from(TARGET_TRANSLATE_KEY);
@@ -35,9 +42,13 @@ pub fn save_translate_api_key(secret: &str) -> ZephResult<()> {
     };
 
     // SAFETY: target 与 bytes 在 CredWriteW 调用同步返回期间全程存活且有效。
-    unsafe {
-        CredWriteW(&cred, 0).map_err(|e| ZephError::Init(format!("保存凭据失败: {e}")))?;
+    let write_res = unsafe { CredWriteW(&cred, 0) };
+    // 写入完成后立即擦除临时堆缓冲中的明文密钥字节
+    for b in &mut bytes {
+        // SAFETY: b 为有效独占可变 u8 引用，volatile 写入防止编译器死存储消除优化。
+        unsafe { core::ptr::write_volatile(b, 0) };
     }
+    write_res.map_err(|e| ZephError::Init(format!("保存凭据失败: {e}")))?;
     Ok(())
 }
 

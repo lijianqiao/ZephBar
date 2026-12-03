@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP,
@@ -22,7 +22,9 @@ use windows::Win32::System::DataExchange::{
     GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -104,16 +106,45 @@ impl Drop for ClipboardOpenGuard {
     }
 }
 
+/// RAII 全局堆内存守卫：在 `SetClipboardData` 成功接管所有权前，若中途失败则自动 `GlobalFree` 防泄漏
+struct GlobalMemGuard {
+    hmem: HGLOBAL,
+    owned: bool,
+}
+
+impl GlobalMemGuard {
+    fn new(hmem: HGLOBAL) -> Self {
+        Self { hmem, owned: true }
+    }
+
+    fn disarm(&mut self) {
+        self.owned = false;
+    }
+}
+
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if self.owned && !self.hmem.0.is_null() {
+            // SAFETY: 仅在 SetClipboardData 未成功接管前释放本进程 GlobalAlloc 分配的句柄。
+            unsafe {
+                let _ = GlobalFree(Some(self.hmem));
+            }
+        }
+    }
+}
+
 /// 将 UTF-8 文本以 `CF_UNICODETEXT` 格式写入系统剪贴板，并标记自身序列号防自捕获
 pub fn set_clipboard_text(text: &str) -> ZephResult<()> {
     let _guard = ClipboardOpenGuard::open(None)?;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
-    // SAFETY: 全局内存写入后所有权移交系统剪贴板。
+    // SAFETY: GlobalMemGuard 保证 GlobalLock 或 SetClipboardData 失败时自动释放 HGLOBAL；
+    // SetClipboardData 成功后立刻 disarm 将句柄所有权移交系统剪贴板。
     unsafe {
         EmptyClipboard().map_err(|e| ZephError::Init(format!("清空剪贴板失败: {e}")))?;
         let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)?;
+        let mut mem_guard = GlobalMemGuard::new(hmem);
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             return Err(ZephError::Init("锁定剪贴板内存失败".to_string()));
@@ -121,6 +152,7 @@ pub fn set_clipboard_text(text: &str) -> ZephResult<()> {
         core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
         let _ = GlobalUnlock(hmem);
         SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)))?;
+        mem_guard.disarm();
         LAST_SELF_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
     }
     Ok(())
@@ -146,10 +178,12 @@ pub fn paste_text_to_previous_window(
 
 /// 读取当前剪贴板中的纯文本
 pub fn get_clipboard_text() -> Option<String> {
+    // SAFETY: IsClipboardFormatAvailable 为无副作用只读系统查询。
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) }.is_err() {
         return None;
     }
     let _guard = ClipboardOpenGuard::open(None).ok()?;
+    // SAFETY: 当前持有 ClipboardOpenGuard，剪贴板锁处于有效打开状态。
     unsafe { read_unicode_text_locked() }
 }
 
@@ -218,16 +252,19 @@ fn has_sensitive_clipboard_marker() -> bool {
             let id = RegisterClipboardFormatW(fmt_name);
             if id != 0 && IsClipboardFormatAvailable(id).is_ok() {
                 if fmt_name == w!("CanIncludeInClipboardHistory") {
-                    // 按微软规范 CanIncludeInClipboardHistory 值为 DWORD 0 时表示禁止历史记录；为保守安全起见读值确认
+                    // 按微软规范 CanIncludeInClipboardHistory 值为 DWORD 0 时表示禁止历史记录；先核验 GlobalSize >= 4
                     if let Ok(_guard) = ClipboardOpenGuard::open(None)
                         && let Ok(handle) = GetClipboardData(id)
                     {
-                        let ptr = GlobalLock(HGLOBAL(handle.0));
-                        if !ptr.is_null() {
-                            let val = *(ptr.cast::<u32>());
-                            let _ = GlobalUnlock(HGLOBAL(handle.0));
-                            if val == 0 {
-                                return true;
+                        let hmem = HGLOBAL(handle.0);
+                        if GlobalSize(hmem) >= std::mem::size_of::<u32>() {
+                            let ptr = GlobalLock(hmem);
+                            if !ptr.is_null() {
+                                let val = core::ptr::read_unaligned(ptr.cast::<u32>());
+                                let _ = GlobalUnlock(hmem);
+                                if val == 0 {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -272,26 +309,34 @@ fn get_clipboard_owner_basename() -> Option<String> {
 }
 
 unsafe fn read_unicode_text_locked() -> Option<String> {
+    // SAFETY: 调用方已持有 ClipboardOpenGuard；通过 GlobalSize 限制最大可读 u16 单元数，防止外部未终止字符串越界。
     unsafe {
         let handle = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
         let hmem = HGLOBAL(handle.0);
+        let max_units = (GlobalSize(hmem) / std::mem::size_of::<u16>()).min(2_000_000);
+        if max_units == 0 {
+            return None;
+        }
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             return None;
         }
         let wide_ptr = ptr.cast::<u16>();
         let mut len = 0usize;
-        while *wide_ptr.add(len) != 0 && len < 2_000_000 {
+        while len < max_units && core::ptr::read_unaligned(wide_ptr.add(len)) != 0 {
             len += 1;
         }
-        let slice = core::slice::from_raw_parts(wide_ptr, len);
-        let text = String::from_utf16_lossy(slice);
+        let mut units = Vec::with_capacity(len);
+        for i in 0..len {
+            units.push(core::ptr::read_unaligned(wide_ptr.add(i)));
+        }
         let _ = GlobalUnlock(hmem);
-        Some(text)
+        Some(String::from_utf16_lossy(&units))
     }
 }
 
 unsafe fn read_hdrop_files_locked() -> Option<Vec<String>> {
+    // SAFETY: 调用方已持有 ClipboardOpenGuard；DragQueryFileW 按固定栈缓冲区 [u16; 512] 读取路径。
     unsafe {
         let handle = GetClipboardData(CF_HDROP_ID).ok()?;
         let hdrop = HDROP(handle.0);
@@ -304,7 +349,9 @@ unsafe fn read_hdrop_files_locked() -> Option<Vec<String>> {
         for i in 0..count.min(32) {
             let len = DragQueryFileW(hdrop, i, Some(&mut buf));
             if len > 0 {
-                files.push(String::from_utf16_lossy(&buf[..len as usize]));
+                files.push(String::from_utf16_lossy(
+                    &buf[..(len as usize).min(buf.len())],
+                ));
             }
         }
         (!files.is_empty()).then_some(files)
@@ -312,6 +359,7 @@ unsafe fn read_hdrop_files_locked() -> Option<Vec<String>> {
 }
 
 unsafe fn read_bitmap_bgra_locked() -> Option<BgraImage> {
+    // SAFETY: 调用方已持有 ClipboardOpenGuard；限制位图最大 4096x4096 并使用 checked_mul 防整数溢出或超大分配。
     unsafe {
         let handle = GetClipboardData(CF_BITMAP_ID).ok()?;
         let hbmp = HBITMAP(handle.0);
@@ -324,12 +372,15 @@ unsafe fn read_bitmap_bgra_locked() -> Option<BgraImage> {
         {
             return None;
         }
-        if bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 8192 || bmp.bmHeight > 8192 {
+        if bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 4096 || bmp.bmHeight > 4096 {
             return None;
         }
 
         let width = bmp.bmWidth as u32;
         let height = bmp.bmHeight as u32;
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
             return None;
@@ -348,7 +399,7 @@ unsafe fn read_bitmap_bgra_locked() -> Option<BgraImage> {
             ..Default::default()
         };
 
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut pixels = vec![0u8; byte_len];
         let lines = GetDIBits(
             dc,
             hbmp,

@@ -79,9 +79,9 @@ impl TrayIcon {
         }
     }
 
-    /// 在鼠标位置弹出托盘右键菜单并返回选中的动作
-    pub fn show_context_menu(
-        &self,
+    /// 基于窗口句柄弹出模态右键菜单（允许调用方在进入 `TrackPopupMenu` 嵌套消息循环前先释放状态借用）
+    pub fn show_context_menu_for_hwnd(
+        hwnd: HWND,
         dnd_enabled: bool,
         fullscreen_active: bool,
     ) -> Option<TrayAction> {
@@ -147,22 +147,17 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 Some(0),
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(
-                Some(self.hwnd),
-                WM_NULL,
-                Default::default(),
-                Default::default(),
-            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, Default::default(), Default::default());
             let _ = DestroyMenu(menu);
 
             match cmd.0 as u32 {

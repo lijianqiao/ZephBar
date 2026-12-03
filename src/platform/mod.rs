@@ -8,6 +8,7 @@
 pub mod autostart;
 pub mod clipboard;
 pub mod credential;
+pub mod everything_ipc;
 pub mod fullscreen;
 pub mod graphics;
 pub mod hotkey;

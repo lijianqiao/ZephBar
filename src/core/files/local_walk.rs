@@ -294,15 +294,17 @@ fn watch_drive_loop(backend: Arc<LocalWalkBackend>, drive_root: &str) {
     }
     let _dir_guard = DirGuard(dir_handle);
 
-    let mut buffer = vec![0u8; 64 * 1024];
+    // 使用 u32 数组确保底层缓冲严格满足 4 字节对齐（64KB = 16384 * 4 bytes）
+    let mut aligned_words = vec![0u32; 16 * 1024];
+    let byte_cap = aligned_words.len() * std::mem::size_of::<u32>();
     loop {
         let mut bytes_returned = 0u32;
-        // SAFETY: buffer 对齐且在阻塞等待期间完全独占，dir_handle 有效。
+        // SAFETY: aligned_words 满足 FILE_NOTIFY_INFORMATION 所需的 4 字节对齐，且阻塞期间独占可写。
         let res = unsafe {
             ReadDirectoryChangesW(
                 dir_handle,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
+                aligned_words.as_mut_ptr().cast(),
+                byte_cap as u32,
                 true,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
                 Some(&raw mut bytes_returned),
@@ -322,25 +324,34 @@ fn watch_drive_loop(backend: Arc<LocalWalkBackend>, drive_root: &str) {
             continue;
         }
 
+        let valid_len = (bytes_returned as usize).min(byte_cap);
+        // SAFETY: aligned_words 连续有效且长度为 byte_cap 字节，仅读取内核实际写回的前 valid_len 字节。
+        let buffer: &[u8] =
+            unsafe { core::slice::from_raw_parts(aligned_words.as_ptr().cast::<u8>(), valid_len) };
+
         let mut need_rebuild = false;
         if let Ok(mut delta) = backend.delta.write() {
             let mut offset = 0usize;
-            while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes_returned as usize
-            {
-                // SAFETY: 已校验偏移位于返回的合法字节区间内。
-                let info =
-                    unsafe { &*(buffer[offset..].as_ptr().cast::<FILE_NOTIFY_INFORMATION>()) };
+            let hdr_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
+            while offset.saturating_add(hdr_size) <= buffer.len() {
+                // SAFETY: 已校验 offset + hdr_size <= buffer.len()，使用 read_unaligned 彻底消除引用对齐假设。
+                let info = unsafe {
+                    core::ptr::read_unaligned(
+                        buffer[offset..].as_ptr().cast::<FILE_NOTIFY_INFORMATION>(),
+                    )
+                };
                 let name_byte_len = info.FileNameLength as usize;
                 let name_start = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-                if name_start + name_byte_len <= bytes_returned as usize {
-                    // SAFETY: FileName 紧邻结构体末尾，长度为 FileNameLength 字节的 UTF-16LE。
-                    let u16_slice = unsafe {
-                        core::slice::from_raw_parts(
-                            buffer[name_start..].as_ptr().cast::<u16>(),
-                            name_byte_len / 2,
-                        )
-                    };
-                    let rel = String::from_utf16_lossy(u16_slice);
+                if let Some(name_end) = name_start.checked_add(name_byte_len)
+                    && name_end <= buffer.len()
+                    && name_byte_len.is_multiple_of(2)
+                {
+                    let (pairs, _) = buffer[name_start..name_end].as_chunks::<2>();
+                    let mut wide = Vec::with_capacity(pairs.len());
+                    for &[lo, hi] in pairs {
+                        wide.push(u16::from_le_bytes([lo, hi]));
+                    }
+                    let rel = String::from_utf16_lossy(&wide);
                     let full_path = format!("{root_with_slash}{rel}");
                     let lower_full = full_path.to_lowercase();
                     let file_name = Path::new(&full_path)
@@ -456,6 +467,7 @@ fn enumerate_fixed_drives() -> Vec<String> {
             let letter = (b'A' + bit as u8) as char;
             let root = format!("{letter}:\\");
             let wide = HSTRING::from(root.as_str());
+            // SAFETY: wide 为合法以 NUL 结尾的盘符根路径字符串，GetDriveTypeW 为只读查询。
             let dtype = unsafe { GetDriveTypeW(&wide) };
             if dtype == DRIVE_FIXED {
                 drives.push(format!("{letter}:"));

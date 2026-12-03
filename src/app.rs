@@ -8,6 +8,7 @@
 //!    - 低优先级 `Index 初始化线程`（扫描应用、scripts/ 自定义脚本、`ZDCT` 离线词典与本地文件增量索引）；
 //! 3. UI STA 主线程专职处理双全局热键、零轮询剪贴板通知、60/120Hz 阻尼弹簧动画、IMM32 中文输入法与全屏免打扰。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -845,7 +846,11 @@ impl AppContext {
                 }
             }
             ItemAction::OpenUrl(url) => {
-                let _ = open_path(std::path::Path::new(&url), false);
+                if is_allowed_http_url(&url) {
+                    let _ = open_path(std::path::Path::new(url.trim()), false);
+                } else {
+                    self.show_toast("已拦截非 HTTP/HTTPS 外部链接");
+                }
             }
             ItemAction::OpenSettings => {
                 self.open_settings_panel();
@@ -1328,44 +1333,34 @@ impl AppContext {
         handled
     }
 
-    fn on_tray_event(&mut self, lparam: LPARAM) {
-        let msg = (lparam.0 as u32) & 0xFFFF;
-        if msg == WM_LBUTTONUP {
-            self.toggle_launcher();
-        } else if msg == WM_RBUTTONUP {
-            let action = self.tray.as_ref().and_then(|tray| {
-                tray.show_context_menu(self.state.dnd_enabled, self.state.fullscreen_suppressed)
-            });
-            if let Some(action) = action {
-                match action {
-                    TrayAction::ToggleLauncher => self.toggle_launcher(),
-                    TrayAction::OpenSettings => self.open_settings_panel(),
-                    TrayAction::RebuildIndex => {
-                        self.shared.files.trigger_local_rebuild();
-                        self.show_toast("正在后台重建本地全盘索引");
-                    }
-                    TrayAction::OpenConfigDir => {
-                        let _ = open_path(&self.paths.user_data_dir, false);
-                    }
-                    TrayAction::ToggleFullscreenDnd => {
-                        self.state.dnd_enabled = !self.state.dnd_enabled;
-                        let mut cfg = self.config_store.get().clone();
-                        cfg.dnd_enabled = self.state.dnd_enabled;
-                        let _ = self.config_store.update(cfg);
-                        self.refresh_fullscreen_dnd();
-                        let tip = if self.state.dnd_enabled {
-                            "全屏免打扰已开启"
-                        } else {
-                            "全屏免打扰已关闭"
-                        };
-                        self.show_toast(tip);
-                    }
-                    TrayAction::Exit => {
-                        // SAFETY: 发送 WM_QUIT 干净退出消息循环。
-                        unsafe {
-                            PostQuitMessage(0);
-                        }
-                    }
+    fn execute_tray_action(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::ToggleLauncher => self.toggle_launcher(),
+            TrayAction::OpenSettings => self.open_settings_panel(),
+            TrayAction::RebuildIndex => {
+                self.shared.files.trigger_local_rebuild();
+                self.show_toast("正在后台重建本地全盘索引");
+            }
+            TrayAction::OpenConfigDir => {
+                let _ = open_path(&self.paths.user_data_dir, false);
+            }
+            TrayAction::ToggleFullscreenDnd => {
+                self.state.dnd_enabled = !self.state.dnd_enabled;
+                let mut cfg = self.config_store.get().clone();
+                cfg.dnd_enabled = self.state.dnd_enabled;
+                let _ = self.config_store.update(cfg);
+                self.refresh_fullscreen_dnd();
+                let tip = if self.state.dnd_enabled {
+                    "全屏免打扰已开启"
+                } else {
+                    "全屏免打扰已关闭"
+                };
+                self.show_toast(tip);
+            }
+            TrayAction::Exit => {
+                // SAFETY: 发送 WM_QUIT 干净退出消息循环。
+                unsafe {
+                    PostQuitMessage(0);
                 }
             }
         }
@@ -1441,7 +1436,7 @@ pub fn run() -> ZephResult<()> {
     let db_path = paths.sqlite_db_file();
     let clip_images_dir = paths.clipboard_images_dir();
 
-    let mut ctx = Box::new(AppContext::new(
+    let ctx_cell = Box::new(RefCell::new(AppContext::new(
         paths,
         config_store,
         db,
@@ -1452,35 +1447,38 @@ pub fn run() -> ZephResult<()> {
             io_tx: io_tx.clone(),
             io_rx,
         },
-    ));
-    let ctx_ptr: *mut AppContext = &raw mut *ctx;
+    )));
+    let ctx_ptr: *const RefCell<AppContext> = &raw const *ctx_cell;
 
-    let (hwnd, dpi) = create_main_window(main_wnd_proc, ctx_ptr.cast())?;
-    ctx.hwnd = hwnd;
-    ctx.dpi = dpi;
+    let (hwnd, dpi) = create_main_window(main_wnd_proc, ctx_ptr.cast_mut().cast())?;
+    {
+        let mut ctx = ctx_cell.borrow_mut();
+        ctx.hwnd = hwnd;
+        ctx.dpi = dpi;
 
-    let is_win11 = is_windows_11_or_newer();
-    let renderer = LiquidGlassRenderer::new(hwnd, dpi, is_win11)?;
-    ctx.renderer = Some(renderer);
+        let is_win11 = is_windows_11_or_newer();
+        let renderer = LiquidGlassRenderer::new(hwnd, dpi, is_win11)?;
+        ctx.renderer = Some(renderer);
 
-    let tray = TrayIcon::create(hwnd)?;
-    let hotkey = match GlobalHotkey::register_default(hwnd) {
-        Ok(hk) => hk,
-        Err(ZephError::HotkeyConflict { shortcut }) => {
-            tray.show_warning_balloon(
-                "ZephBar 热键冲突",
-                &format!("默认热键 {shortcut} 已被其他程序占用，可通过系统托盘单击呼出。"),
-            );
-            GlobalHotkey::inactive(hwnd)
-        }
-        Err(err) => return Err(err),
-    };
-    ctx.hotkey = Some(hotkey);
-    ctx.tray = Some(tray);
-    ctx.toast = ToastWindow::create().ok();
-    ctx.pill_idle = PillIdleWindow::create(hwnd).ok();
-    ctx._clipboard_listener = Some(ClipboardListener::register(hwnd));
-    ctx._fullscreen_hook = FullscreenHook::install(hwnd);
+        let tray = TrayIcon::create(hwnd)?;
+        let hotkey = match GlobalHotkey::register_default(hwnd) {
+            Ok(hk) => hk,
+            Err(ZephError::HotkeyConflict { shortcut }) => {
+                tray.show_warning_balloon(
+                    "ZephBar 热键冲突",
+                    &format!("默认热键 {shortcut} 已被其他程序占用，可通过系统托盘单击呼出。"),
+                );
+                GlobalHotkey::inactive(hwnd)
+            }
+            Err(err) => return Err(err),
+        };
+        ctx.hotkey = Some(hotkey);
+        ctx.tray = Some(tray);
+        ctx.toast = ToastWindow::create().ok();
+        ctx.pill_idle = PillIdleWindow::create(hwnd).ok();
+        ctx._clipboard_listener = Some(ClipboardListener::register(hwnd));
+        ctx._fullscreen_hook = FullscreenHook::install(hwnd);
+    }
 
     // 启动固定 Search Worker 线程（带队列积压跳过，仅处理最新搜索请求）
     let worker_hwnd_raw = hwnd.0 as isize;
@@ -1689,10 +1687,13 @@ pub fn run() -> ZephResult<()> {
         cache_path: rates_path,
     });
 
-    ctx.refresh_fullscreen_dnd();
-    ctx.sync_pill_idle_visibility();
-    if !ctx.state.fullscreen_suppressed {
-        ctx.show_toast("ZephBar 已就绪 · Alt + Space");
+    {
+        let mut ctx = ctx_cell.borrow_mut();
+        ctx.refresh_fullscreen_dnd();
+        ctx.sync_pill_idle_visibility();
+        if !ctx.state.fullscreen_suppressed {
+            ctx.show_toast("ZephBar 已就绪 · Alt + Space");
+        }
     }
 
     let mut msg = MSG::default();
@@ -1716,20 +1717,88 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        // SAFETY: WM_NCCREATE 时提取 CREATESTRUCTW 中的 AppContext 指针绑定窗口生命周期。
+        // SAFETY: WM_NCCREATE 时提取 CREATESTRUCTW 中的 RefCell<AppContext> 指针绑定窗口生命周期。
         unsafe {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
+    if msg == WM_DESTROY {
+        // SAFETY: 窗口销毁瞬间解绑用户数据指针，防止尾随消息继续借用上下文。
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        return LRESULT(0);
+    }
 
-    // SAFETY: GWLP_USERDATA 仅在 run() 存活期间有效。
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppContext;
-    if ptr.is_null() {
+    // 非业务处理消息在触碰 RefCell 之前直接交由系统处理，避免 ShowWindow / SetWindowPos 同步重入产生借用冲突
+    let is_handled_msg = matches!(
+        msg,
+        WM_HOTKEY
+            | WM_CLIPBOARDUPDATE
+            | WM_APP_SEARCH_DONE
+            | WM_APP_IO_DONE
+            | WM_APP_FULLSCREEN_CHECK
+            | WM_APP_TRAY
+            | WM_APP_PILL_CLICK
+            | WM_ACTIVATE
+            | WM_TIMER
+            | WM_KEYDOWN
+            | WM_CHAR
+            | WM_IME_STARTCOMPOSITION
+            | WM_IME_COMPOSITION
+            | WM_IME_ENDCOMPOSITION
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_DPICHANGED
+    );
+    if !is_handled_msg {
+        // SAFETY: 默认消息转发至 Win32 DefWindowProcW。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let ctx = unsafe { &mut *ptr };
+    if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
+        return LRESULT(0);
+    }
+
+    // SAFETY: GWLP_USERDATA 在 run() 存活期内指向同一 UI STA 线程上的有效 RefCell<AppContext>。
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<AppContext>;
+    if ptr.is_null() {
+        // SAFETY: 指针已解绑时退回默认窗口过程。
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: ptr 非空且与主线程生命周期绑定，通过 RefCell 动态借用杜绝重入可变引用别名（Aliasing UB）。
+    let cell = unsafe { &*ptr };
+
+    if msg == WM_APP_TRAY {
+        let tray_msg = (lparam.0 as u32) & 0xFFFF;
+        if tray_msg == WM_LBUTTONUP {
+            if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.toggle_launcher();
+            }
+        } else if tray_msg == WM_RBUTTONUP {
+            // 在进入 TrackPopupMenu 嵌套模态消息循环前主动释放 RefCell 借用，保证弹窗期间定时器与消息重入零冲突
+            let menu_flags = cell.try_borrow().ok().and_then(|ctx| {
+                ctx.tray
+                    .as_ref()
+                    .map(|_| (ctx.state.dnd_enabled, ctx.state.fullscreen_suppressed))
+            });
+            if let Some((dnd_enabled, fullscreen_suppressed)) = menu_flags
+                && let Some(action) =
+                    TrayIcon::show_context_menu_for_hwnd(hwnd, dnd_enabled, fullscreen_suppressed)
+                && let Ok(mut ctx) = cell.try_borrow_mut()
+            {
+                ctx.execute_tray_action(action);
+            }
+        }
+        return LRESULT(0);
+    }
+
+    let Ok(mut ctx) = cell.try_borrow_mut() else {
+        // 若正处于同步 API（如 ShowWindow / 文件夹选择框）重入栈中，安全跳过本次重入回调
+        return LRESULT(0);
+    };
 
     match msg {
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE => {
@@ -1760,17 +1829,12 @@ unsafe extern "system" fn main_wnd_proc(
             ctx.refresh_fullscreen_dnd();
             LRESULT(0)
         }
-        WM_APP_TRAY => {
-            ctx.on_tray_event(lparam);
-            LRESULT(0)
-        }
         WM_APP_PILL_CLICK => {
             ctx.open_launcher(false);
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            let state = (wparam.0 & 0xFFFF) as u32;
-            if state == WA_INACTIVE && !ctx.suppress_blur_hide {
+            if !ctx.suppress_blur_hide {
                 ctx.hide_launcher();
             }
             LRESULT(0)
@@ -1838,6 +1902,8 @@ unsafe extern "system" fn main_wnd_proc(
             if ctx.on_ime_composition(lparam) {
                 LRESULT(0)
             } else {
+                drop(ctx);
+                // SAFETY: 未消费的 IME 组合消息交还系统默认处理。
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
@@ -1864,8 +1930,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            ctx.dpi = new_dpi.max(96);
-            // SAFETY: 系统提供的建议窗口位置矩形。
+            let target_dpi = new_dpi.max(96);
+            ctx.dpi = target_dpi;
+            // SAFETY: 系统提供的建议窗口位置矩形指针在 WM_DPICHANGED 回调期内有效。
             unsafe {
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -1879,19 +1946,27 @@ unsafe extern "system" fn main_wnd_proc(
                 );
             }
             if let Some(renderer) = &mut ctx.renderer {
-                let _ = renderer.update_dpi(ctx.dpi);
+                let _ = renderer.update_dpi(target_dpi);
             }
             ctx.render_now();
             LRESULT(0)
         }
-        WM_DESTROY => {
-            unsafe {
-                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
-            LRESULT(0)
+        _ => {
+            drop(ctx);
+            // SAFETY: 兜底交由系统默认窗口过程处理。
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn is_allowed_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
 }
 
 fn is_key_down(vk: i32) -> bool {

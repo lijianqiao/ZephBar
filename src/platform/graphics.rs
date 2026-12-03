@@ -130,6 +130,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
             "BorderMode" => 2,
             _ => return Err(E_INVALIDARG.into()),
         };
+        // SAFETY: Composition 引擎回调传入的 index 与 mapping 若非空则指向有效可写输出参数。
         unsafe {
             if !index.is_null() {
                 *index = prop_idx;
@@ -504,12 +505,13 @@ impl LiquidGlassRenderer {
         let cap = layout.capsule;
         let r = layout.corner_radius;
 
-        // 1. 三层柔和圆角扩散投影（自然贴合任意圆角，无直角黑框）
-        let shadow_layers: &[(f32, f32, f32)] =
-            &[(2.0, 4.0, 0.055), (6.0, 10.0, 0.042), (12.0, 18.0, 0.028)];
-        for &(spread, y_shift, alpha) in shadow_layers {
-            let shadow_brush = unsafe {
-                dc.CreateSolidColorBrush(
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且所有 COM 对象在同一 UI STA 线程内访问。
+        unsafe {
+            // 1. 三层柔和圆角扩散投影（自然贴合任意圆角，无直角黑框）
+            let shadow_layers: &[(f32, f32, f32)] =
+                &[(2.0, 4.0, 0.055), (6.0, 10.0, 0.042), (12.0, 18.0, 0.028)];
+            for &(spread, y_shift, alpha) in shadow_layers {
+                let shadow_brush = dc.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
                         r: 0.06,
                         g: 0.11,
@@ -517,74 +519,61 @@ impl LiquidGlassRenderer {
                         a: alpha,
                     },
                     None,
-                )?
-            };
-            let shadow_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: cap.left - spread * 0.5,
-                    top: cap.top + y_shift - spread * 0.3,
-                    right: cap.right + spread * 0.5,
-                    bottom: cap.bottom + y_shift + spread * 0.7,
-                },
-                radiusX: r + spread * 0.4,
-                radiusY: r + spread * 0.4,
-            };
-            unsafe {
+                )?;
+                let shadow_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cap.left - spread * 0.5,
+                        top: cap.top + y_shift - spread * 0.3,
+                        right: cap.right + spread * 0.5,
+                        bottom: cap.bottom + y_shift + spread * 0.7,
+                    },
+                    radiusX: r + spread * 0.4,
+                    radiusY: r + spread * 0.4,
+                };
                 dc.FillRoundedRectangle(&shadow_rect, &shadow_brush);
             }
-        }
 
-        // 2. 浅白液态玻璃上下线性渐变底色
-        let fill_brush = unsafe {
-            create_vertical_gradient(
+            // 2. 浅白液态玻璃上下线性渐变底色
+            let fill_brush = create_vertical_gradient(
                 dc,
                 cap.top,
                 cap.bottom,
                 self.theme.surface_top,
                 self.theme.surface_bottom,
-            )?
-        };
-        let cap_rr = to_rounded_rect(cap, r);
-        unsafe {
+            )?;
+            let cap_rr = to_rounded_rect(cap, r);
             dc.FillRoundedRectangle(&cap_rr, &fill_brush);
-        }
 
-        // 3. 顶部极浅环境光高光内晕（增强玻璃通透厚度感）
-        let sheen_bottom = (cap.top + 28.0).min(cap.bottom);
-        let sheen_brush = unsafe {
-            create_vertical_gradient(
+            // 3. 顶部极浅环境光高光内晕（增强玻璃通透厚度感）
+            let sheen_bottom = (cap.top + 28.0).min(cap.bottom);
+            let sheen_brush = create_vertical_gradient(
                 dc,
                 cap.top,
                 sheen_bottom,
                 ColorRgba::from_rgb8(255, 255, 255, 0.40),
                 ColorRgba::from_rgb8(255, 255, 255, 0.0),
-            )?
-        };
-        let sheen_rect = RectF::new(cap.left + 1.0, cap.top + 1.0, cap.right - 1.0, sheen_bottom);
-        unsafe {
+            )?;
+            let sheen_rect =
+                RectF::new(cap.left + 1.0, cap.top + 1.0, cap.right - 1.0, sheen_bottom);
             dc.FillRoundedRectangle(
                 &to_rounded_rect(sheen_rect, (r - 1.0).max(0.0)),
                 &sheen_brush,
             );
-        }
 
-        // 4. 1px 玻璃高光描边（顶部近纯白、底部柔和冷灰蓝）
-        let border_brush = unsafe {
-            create_vertical_gradient(
+            // 4. 1px 玻璃高光描边（顶部近纯白、底部柔和冷灰蓝）
+            let border_brush = create_vertical_gradient(
                 dc,
                 cap.top,
                 cap.bottom,
                 self.theme.border_top,
                 self.theme.border_bottom,
-            )?
-        };
-        let border_rect = RectF::new(
-            cap.left + 0.5,
-            cap.top + 0.5,
-            cap.right - 0.5,
-            cap.bottom - 0.5,
-        );
-        unsafe {
+            )?;
+            let border_rect = RectF::new(
+                cap.left + 0.5,
+                cap.top + 0.5,
+                cap.right - 0.5,
+                cap.bottom - 0.5,
+            );
             dc.DrawRoundedRectangle(&to_rounded_rect(border_rect, r), &border_brush, 1.0, None);
         }
 
@@ -605,11 +594,12 @@ impl LiquidGlassRenderer {
             return Ok(None);
         }
 
-        // 左侧极简 1.6px 放大镜图标（纯矢量绘制，无位图锯齿）
-        let icon_cx = layout.capsule.left + 32.0;
-        let icon_cy = bar.top + bar.height() * 0.5 - 1.0;
-        let icon_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且所有 D2D/DirectWrite 接口在同一 UI STA 线程访问。
         unsafe {
+            // 左侧极简 1.6px 放大镜图标（纯矢量绘制，无位图锯齿）
+            let icon_cx = layout.capsule.left + 32.0;
+            let icon_cy = bar.top + bar.height() * 0.5 - 1.0;
+            let icon_brush = create_solid_brush(dc, self.theme.text_secondary)?;
             dc.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 {
@@ -636,16 +626,13 @@ impl LiquidGlassRenderer {
                 1.7,
                 None,
             );
-        }
 
-        // 若已进入前缀胶囊模式，在放大镜右侧渲染轻量圆角胶囊
-        if let (Some(pill_rect), Some(label)) = (layout.prefix_pill_rect, state.prefix_label()) {
-            let pill_bg =
-                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))? };
-            let pill_border =
-                unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.28))? };
-            let pill_text_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
-            unsafe {
+            // 若已进入前缀胶囊模式，在放大镜右侧渲染轻量圆角胶囊
+            if let (Some(pill_rect), Some(label)) = (layout.prefix_pill_rect, state.prefix_label())
+            {
+                let pill_bg = create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))?;
+                let pill_border = create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.28))?;
+                let pill_text_brush = create_solid_brush(dc, self.theme.caret)?;
                 dc.FillRoundedRectangle(&to_rounded_rect(pill_rect, 9.0), &pill_bg);
                 dc.DrawRoundedRectangle(&to_rounded_rect(pill_rect, 9.0), &pill_border, 0.8, None);
                 draw_single_line(
@@ -657,26 +644,23 @@ impl LiquidGlassRenderer {
                     pill_rect,
                 )?;
             }
-        }
 
-        let text_left = bar.left + 30.0;
-        let text_width = (bar.right - text_left).max(16.0);
-        let text_height = bar.height();
+            let text_left = bar.left + 30.0;
+            let text_width = (bar.right - text_left).max(16.0);
+            let text_height = bar.height();
 
-        let snap = state.input.display_snapshot();
-        if snap.text.is_empty() {
-            // 空态按当前模式展示极简占位符，不堆砌标语
-            let placeholder_w: Vec<u16> = state.search_mode.placeholder().encode_utf16().collect();
-            let placeholder_brush = unsafe { create_solid_brush(dc, self.theme.text_placeholder)? };
-            let text_layout: IDWriteTextLayout = unsafe {
-                self.dwrite_factory.CreateTextLayout(
+            let snap = state.input.display_snapshot();
+            if snap.text.is_empty() {
+                // 空态按当前模式展示极简占位符，不堆砌标语
+                let placeholder_w: Vec<u16> =
+                    state.search_mode.placeholder().encode_utf16().collect();
+                let placeholder_brush = create_solid_brush(dc, self.theme.text_placeholder)?;
+                let text_layout: IDWriteTextLayout = self.dwrite_factory.CreateTextLayout(
                     &placeholder_w,
                     &self.fmt_search,
                     text_width,
                     text_height,
-                )?
-            };
-            unsafe {
+                )?;
                 dc.DrawTextLayout(
                     Vector2 {
                         x: text_left,
@@ -686,60 +670,52 @@ impl LiquidGlassRenderer {
                     &placeholder_brush,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
-            }
 
-            // 空态也绘制闪烁光标并回传精确坐标，确保一上来直接打中文时候选框位置精准
-            let caret_top = bar.top + (text_height - 24.0) * 0.5;
-            if caret_visible {
-                let caret_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
-                unsafe {
+                // 空态也绘制闪烁光标并回传精确坐标，确保一上来直接打中文时候选框位置精准
+                let caret_top = bar.top + (text_height - 24.0) * 0.5;
+                if caret_visible {
+                    let caret_brush = create_solid_brush(dc, self.theme.caret)?;
                     dc.FillRoundedRectangle(
                         &to_rounded_rect(RectF::from_xywh(text_left, caret_top, 1.8, 24.0), 0.9),
                         &caret_brush,
                     );
                 }
+                return Ok(Some(CaretPixelPos {
+                    x: (text_left * scale).round() as i32,
+                    y: (caret_top * scale).round() as i32,
+                    line_height: (26.0 * scale).round() as i32,
+                }));
             }
-            return Ok(Some(CaretPixelPos {
-                x: (text_left * scale).round() as i32,
-                y: (caret_top * scale).round() as i32,
-                line_height: (26.0 * scale).round() as i32,
-            }));
-        }
 
-        // 有输入文本时构建 DirectWrite TextLayout，精确支持选区、光标和 IME 预编辑下划线
-        let wide: Vec<u16> = snap.text.encode_utf16().collect();
-        let text_layout: IDWriteTextLayout = unsafe {
-            self.dwrite_factory.CreateTextLayout(
+            // 有输入文本时构建 DirectWrite TextLayout，精确支持选区、光标和 IME 预编辑下划线
+            let wide: Vec<u16> = snap.text.encode_utf16().collect();
+            let text_layout: IDWriteTextLayout = self.dwrite_factory.CreateTextLayout(
                 &wide,
                 &self.fmt_search,
                 text_width,
                 text_height,
-            )?
-        };
+            )?;
 
-        // 1. 若有选区则绘制浅蓝半透明选区底色
-        if let Some((sel_start, sel_end)) = snap.selection_utf16
-            && sel_end > sel_start
-            && let (Some(x1), Some(x2)) = (
-                hit_test_x(&text_layout, sel_start),
-                hit_test_x(&text_layout, sel_end),
-            )
-        {
-            let sel_brush = unsafe { create_solid_brush(dc, self.theme.text_selection_bg)? };
-            let sel_rect = RectF::new(
-                text_left + x1.min(x2),
-                bar.top + (text_height - 26.0) * 0.5,
-                text_left + x1.max(x2),
-                bar.top + (text_height + 26.0) * 0.5,
-            );
-            unsafe {
+            // 1. 若有选区则绘制浅蓝半透明选区底色
+            if let Some((sel_start, sel_end)) = snap.selection_utf16
+                && sel_end > sel_start
+                && let (Some(x1), Some(x2)) = (
+                    hit_test_x(&text_layout, sel_start),
+                    hit_test_x(&text_layout, sel_end),
+                )
+            {
+                let sel_brush = create_solid_brush(dc, self.theme.text_selection_bg)?;
+                let sel_rect = RectF::new(
+                    text_left + x1.min(x2),
+                    bar.top + (text_height - 26.0) * 0.5,
+                    text_left + x1.max(x2),
+                    bar.top + (text_height + 26.0) * 0.5,
+                );
                 dc.FillRoundedRectangle(&to_rounded_rect(sel_rect, 4.0), &sel_brush);
             }
-        }
 
-        // 2. 绘制文本主体
-        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
-        unsafe {
+            // 2. 绘制文本主体
+            let primary_brush = create_solid_brush(dc, self.theme.text_primary)?;
             dc.DrawTextLayout(
                 Vector2 {
                     x: text_left,
@@ -749,19 +725,17 @@ impl LiquidGlassRenderer {
                 &primary_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
-        }
 
-        // 3. 若处于中文输入法预编辑中，绘制蓝色细下划线标示未上屏拼音
-        if let Some((comp_start, comp_end)) = snap.composition_utf16
-            && comp_end > comp_start
-            && let (Some(x1), Some(x2)) = (
-                hit_test_x(&text_layout, comp_start),
-                hit_test_x(&text_layout, comp_end),
-            )
-        {
-            let ime_brush = unsafe { create_solid_brush(dc, self.theme.ime_underline)? };
-            let line_y = bar.top + (text_height + 24.0) * 0.5;
-            unsafe {
+            // 3. 若处于中文输入法预编辑中，绘制蓝色细下划线标示未上屏拼音
+            if let Some((comp_start, comp_end)) = snap.composition_utf16
+                && comp_end > comp_start
+                && let (Some(x1), Some(x2)) = (
+                    hit_test_x(&text_layout, comp_start),
+                    hit_test_x(&text_layout, comp_end),
+                )
+            {
+                let ime_brush = create_solid_brush(dc, self.theme.ime_underline)?;
+                let line_y = bar.top + (text_height + 24.0) * 0.5;
                 dc.DrawLine(
                     Vector2 {
                         x: text_left + x1,
@@ -776,14 +750,11 @@ impl LiquidGlassRenderer {
                     None,
                 );
             }
-        }
 
-        // 4. 精确计算并绘制输入光标，同时返回物理坐标给 IMM32
-        let mut caret_x_rel = 0.0f32;
-        let mut caret_y_rel = 0.0f32;
-        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-        // SAFETY: HitTestTextPosition 写入有效局部栈变量。
-        unsafe {
+            // 4. 精确计算并绘制输入光标，同时返回物理坐标给 IMM32
+            let mut caret_x_rel = 0.0f32;
+            let mut caret_y_rel = 0.0f32;
+            let mut metrics = DWRITE_HIT_TEST_METRICS::default();
             let _ = text_layout.HitTestTextPosition(
                 snap.caret_utf16,
                 false,
@@ -791,24 +762,22 @@ impl LiquidGlassRenderer {
                 &raw mut caret_y_rel,
                 &raw mut metrics,
             );
-        }
-        let caret_x = (text_left + caret_x_rel).min(bar.right);
-        let caret_top = bar.top + (text_height - 24.0) * 0.5;
-        if caret_visible {
-            let caret_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
-            unsafe {
+            let caret_x = (text_left + caret_x_rel).min(bar.right);
+            let caret_top = bar.top + (text_height - 24.0) * 0.5;
+            if caret_visible {
+                let caret_brush = create_solid_brush(dc, self.theme.caret)?;
                 dc.FillRoundedRectangle(
                     &to_rounded_rect(RectF::from_xywh(caret_x, caret_top, 1.8, 24.0), 0.9),
                     &caret_brush,
                 );
             }
-        }
 
-        Ok(Some(CaretPixelPos {
-            x: (caret_x * scale).round() as i32,
-            y: (caret_top * scale).round() as i32,
-            line_height: (26.0 * scale).round() as i32,
-        }))
+            Ok(Some(CaretPixelPos {
+                x: (caret_x * scale).round() as i32,
+                y: (caret_top * scale).round() as i32,
+                line_height: (26.0 * scale).round() as i32,
+            }))
+        }
     }
 
     /// 绘制搜索框下方的极简模式选择胶囊条（搜索 · 计算 · 翻译 · 指令 · 速记）
@@ -823,29 +792,27 @@ impl LiquidGlassRenderer {
         }
 
         let active_idx = state.search_mode.mode_bar_index();
-        let active_bg =
-            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))? };
-        let active_border =
-            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.30))? };
-        let active_text = unsafe { create_solid_brush(dc, self.theme.caret)? };
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
+        unsafe {
+            let active_bg = create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))?;
+            let active_border = create_solid_brush(dc, ColorRgba::from_rgb8(26, 108, 245, 0.30))?;
+            let active_text = create_solid_brush(dc, self.theme.caret)?;
 
-        let idle_bg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))? };
-        let idle_border =
-            unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(15, 23, 42, 0.06))? };
-        let idle_text = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+            let idle_bg = create_solid_brush(dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))?;
+            let idle_border = create_solid_brush(dc, ColorRgba::from_rgb8(15, 23, 42, 0.06))?;
+            let idle_text = create_solid_brush(dc, self.theme.text_secondary)?;
 
-        for (idx, (pill_rect, &(_, label))) in layout
-            .mode_pill_rects
-            .iter()
-            .zip(MODE_BAR_TABS.iter())
-            .enumerate()
-        {
-            if pill_rect.bottom > layout.capsule.bottom - 2.0 {
-                break;
-            }
-            let is_active = active_idx == Some(idx);
-            let rr = to_rounded_rect(*pill_rect, 10.0);
-            unsafe {
+            for (idx, (pill_rect, &(_, label))) in layout
+                .mode_pill_rects
+                .iter()
+                .zip(MODE_BAR_TABS.iter())
+                .enumerate()
+            {
+                if pill_rect.bottom > layout.capsule.bottom - 2.0 {
+                    break;
+                }
+                let is_active = active_idx == Some(idx);
+                let rr = to_rounded_rect(*pill_rect, 10.0);
                 if is_active {
                     dc.FillRoundedRectangle(&rr, &active_bg);
                     dc.DrawRoundedRectangle(&rr, &active_border, 0.8, None);
@@ -887,9 +854,10 @@ impl LiquidGlassRenderer {
         };
         let cap = layout.capsule;
 
-        // 极细分隔线
-        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            // 极细分隔线
+            let div_brush = create_solid_brush(dc, self.theme.divider)?;
             dc.DrawLine(
                 Vector2 {
                     x: cap.left + 16.0,
@@ -903,39 +871,35 @@ impl LiquidGlassRenderer {
                 1.0,
                 None,
             );
-        }
 
-        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
-        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
-        let sel_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
-        let sel_border = unsafe { create_solid_brush(dc, self.theme.selection_border)? };
+            let primary_brush = create_solid_brush(dc, self.theme.text_primary)?;
+            let secondary_brush = create_solid_brush(dc, self.theme.text_secondary)?;
+            let sel_fill = create_solid_brush(dc, self.theme.selection_fill)?;
+            let sel_border = create_solid_brush(dc, self.theme.selection_border)?;
 
-        let (start_idx, visible_items) = state.visible_results_window();
-        for (vis_idx, (row, item)) in layout
-            .row_rects
-            .iter()
-            .zip(visible_items.iter())
-            .enumerate()
-        {
-            if row.bottom > cap.bottom - 4.0 {
-                break;
-            }
+            let (start_idx, visible_items) = state.visible_results_window();
+            for (vis_idx, (row, item)) in layout
+                .row_rects
+                .iter()
+                .zip(visible_items.iter())
+                .enumerate()
+            {
+                if row.bottom > cap.bottom - 4.0 {
+                    break;
+                }
 
-            let abs_idx = start_idx + vis_idx;
-            if abs_idx == state.selected_index {
-                let rr = to_rounded_rect(*row, 12.0);
-                unsafe {
+                let abs_idx = start_idx + vis_idx;
+                if abs_idx == state.selected_index {
+                    let rr = to_rounded_rect(*row, 12.0);
                     dc.FillRoundedRectangle(&rr, &sel_fill);
                     dc.DrawRoundedRectangle(&rr, &sel_border, 0.8, None);
                 }
-            }
 
-            // 左侧图标槽：颜色剪贴板条目渲染真实色块，常规条目渲染浅蓝图标占位
-            let badge_rect = RectF::from_xywh(row.left + 12.0, row.top + 11.0, 28.0, 28.0);
-            if let Some(swatch) = item.color_rgba {
-                let swatch_brush = unsafe { create_solid_brush(dc, swatch)? };
-                let swatch_border = unsafe { create_solid_brush(dc, self.theme.divider)? };
-                unsafe {
+                // 左侧图标槽：颜色剪贴板条目渲染真实色块，常规条目渲染浅蓝图标占位
+                let badge_rect = RectF::from_xywh(row.left + 12.0, row.top + 11.0, 28.0, 28.0);
+                if let Some(swatch) = item.color_rgba {
+                    let swatch_brush = create_solid_brush(dc, swatch)?;
+                    let swatch_border = create_solid_brush(dc, self.theme.divider)?;
                     dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &swatch_brush);
                     dc.DrawRoundedRectangle(
                         &to_rounded_rect(badge_rect, 8.0),
@@ -943,23 +907,19 @@ impl LiquidGlassRenderer {
                         0.9,
                         None,
                     );
-                }
-            } else {
-                let badge_brush =
-                    unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(37, 117, 252, 0.14))? };
-                unsafe {
+                } else {
+                    let badge_brush =
+                        create_solid_brush(dc, ColorRgba::from_rgb8(37, 117, 252, 0.14))?;
                     dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &badge_brush);
                 }
-            }
 
-            let tag_text = if item.pinned {
-                format!("置顶 · {}", item.tag)
-            } else {
-                item.tag.clone()
-            };
-            let title_x = row.left + 52.0;
-            let title_w = (row.width() - 150.0).max(40.0);
-            unsafe {
+                let tag_text = if item.pinned {
+                    format!("置顶 · {}", item.tag)
+                } else {
+                    item.tag.clone()
+                };
+                let title_x = row.left + 52.0;
+                let title_w = (row.width() - 150.0).max(40.0);
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
@@ -985,14 +945,12 @@ impl LiquidGlassRenderer {
                     RectF::from_xywh(row.right - 94.0, row.top + 14.0, 80.0, 20.0),
                 )?;
             }
-        }
 
-        // 结果多于单屏可视行数时，在右侧边缘绘制 3px 极简半透明滚动指示条
-        if state.results.len() > visible_items.len()
-            && let (Some(first_row), Some(last_row)) =
-                (layout.row_rects.first(), layout.row_rects.last())
-        {
-            unsafe {
+            // 结果多于单屏可视行数时，在右侧边缘绘制 3px 极简半透明滚动指示条
+            if state.results.len() > visible_items.len()
+                && let (Some(first_row), Some(last_row)) =
+                    (layout.row_rects.first(), layout.row_rects.last())
+            {
                 draw_scrollbar_thumb(
                     dc,
                     cap.right - 6.5,
@@ -1018,8 +976,9 @@ impl LiquidGlassRenderer {
         let Some(sub_rect) = layout.submenu_rect else {
             return Ok(());
         };
-        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            let div_brush = create_solid_brush(dc, self.theme.divider)?;
             dc.DrawLine(
                 Vector2 {
                     x: sub_rect.left + 4.0,
@@ -1033,31 +992,27 @@ impl LiquidGlassRenderer {
                 1.0,
                 None,
             );
-        }
 
-        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
-        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
-        let active_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
+            let primary_brush = create_solid_brush(dc, self.theme.text_primary)?;
+            let secondary_brush = create_solid_brush(dc, self.theme.text_secondary)?;
+            let active_fill = create_solid_brush(dc, self.theme.selection_fill)?;
 
-        let actions = state.active_sub_actions();
-        let count = actions.len().max(1) as f32;
-        let slot_w = (sub_rect.width() / count).min(130.0);
-        for (i, action) in actions.iter().enumerate() {
-            let pill = RectF::from_xywh(
-                sub_rect.left + i as f32 * (slot_w + 8.0),
-                sub_rect.top + 6.0,
-                slot_w,
-                28.0,
-            );
-            let brush = if i == state.selected_action {
-                unsafe {
+            let actions = state.active_sub_actions();
+            let count = actions.len().max(1) as f32;
+            let slot_w = (sub_rect.width() / count).min(130.0);
+            for (i, action) in actions.iter().enumerate() {
+                let pill = RectF::from_xywh(
+                    sub_rect.left + i as f32 * (slot_w + 8.0),
+                    sub_rect.top + 6.0,
+                    slot_w,
+                    28.0,
+                );
+                let brush = if i == state.selected_action {
                     dc.FillRoundedRectangle(&to_rounded_rect(pill, 10.0), &active_fill);
-                }
-                &primary_brush
-            } else {
-                &secondary_brush
-            };
-            unsafe {
+                    &primary_brush
+                } else {
+                    &secondary_brush
+                };
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
@@ -1083,9 +1038,11 @@ impl LiquidGlassRenderer {
             return Ok(());
         };
         let cap = layout.capsule;
-        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
         let header_y = cap.top + crate::ui::layout::SEARCH_BAR_HEIGHT;
+
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            let div_brush = create_solid_brush(dc, self.theme.divider)?;
             dc.DrawLine(
                 Vector2 {
                     x: cap.left + 16.0,
@@ -1099,18 +1056,16 @@ impl LiquidGlassRenderer {
                 1.0,
                 None,
             );
-        }
 
-        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
-        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
+            let primary_brush = create_solid_brush(dc, self.theme.text_primary)?;
+            let secondary_brush = create_solid_brush(dc, self.theme.text_secondary)?;
 
-        let title_rect = RectF::new(
-            body_rect.left,
-            body_rect.top - 4.0,
-            body_rect.right,
-            body_rect.top + 18.0,
-        );
-        unsafe {
+            let title_rect = RectF::new(
+                body_rect.left,
+                body_rect.top - 4.0,
+                body_rect.right,
+                body_rect.top + 18.0,
+            );
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
@@ -1119,24 +1074,20 @@ impl LiquidGlassRenderer {
                 &primary_brush,
                 title_rect,
             )?;
-        }
 
-        let content_rect = RectF::new(
-            body_rect.left,
-            body_rect.top + 22.0,
-            body_rect.right,
-            body_rect.bottom,
-        );
-        let wide: Vec<u16> = state.preview_body.encode_utf16().collect();
-        let text_layout = unsafe {
-            self.dwrite_factory.CreateTextLayout(
+            let content_rect = RectF::new(
+                body_rect.left,
+                body_rect.top + 22.0,
+                body_rect.right,
+                body_rect.bottom,
+            );
+            let wide: Vec<u16> = state.preview_body.encode_utf16().collect();
+            let text_layout = self.dwrite_factory.CreateTextLayout(
                 &wide,
                 &self.fmt_multiline,
                 content_rect.width(),
                 content_rect.height(),
-            )?
-        };
-        unsafe {
+            )?;
             dc.DrawTextLayout(
                 Vector2 {
                     x: content_rect.left,
@@ -1146,15 +1097,13 @@ impl LiquidGlassRenderer {
                 &primary_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
-        }
 
-        let footer = RectF::new(
-            cap.left + 20.0,
-            cap.bottom - 26.0,
-            cap.right - 20.0,
-            cap.bottom - 6.0,
-        );
-        unsafe {
+            let footer = RectF::new(
+                cap.left + 20.0,
+                cap.bottom - 26.0,
+                cap.right - 20.0,
+                cap.bottom - 6.0,
+            );
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
@@ -1184,9 +1133,10 @@ impl LiquidGlassRenderer {
             cap.right - 12.0,
             cap.bottom - 6.0,
         );
-        let bg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(220, 68, 55, 0.14))? };
-        let fg = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(180, 35, 24, 0.96))? };
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            let bg = create_solid_brush(dc, ColorRgba::from_rgb8(220, 68, 55, 0.14))?;
+            let fg = create_solid_brush(dc, ColorRgba::from_rgb8(180, 35, 24, 0.96))?;
             dc.FillRoundedRectangle(&to_rounded_rect(bar, 10.0), &bg);
             draw_single_line(
                 &self.dwrite_factory,
@@ -1212,20 +1162,21 @@ impl LiquidGlassRenderer {
             return Ok(());
         }
 
-        let primary_brush = unsafe { create_solid_brush(dc, self.theme.text_primary)? };
-        let secondary_brush = unsafe { create_solid_brush(dc, self.theme.text_secondary)? };
-        let accent_brush = unsafe { create_solid_brush(dc, self.theme.caret)? };
-        let div_brush = unsafe { create_solid_brush(dc, self.theme.divider)? };
-        let sel_fill = unsafe { create_solid_brush(dc, self.theme.selection_fill)? };
-        let sel_border = unsafe { create_solid_brush(dc, self.theme.selection_border)? };
-
-        let header_rect = RectF::new(
-            cap.left + 20.0,
-            cap.top + 10.0,
-            cap.right - 20.0,
-            cap.top + 42.0,
-        );
+        // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            let primary_brush = create_solid_brush(dc, self.theme.text_primary)?;
+            let secondary_brush = create_solid_brush(dc, self.theme.text_secondary)?;
+            let accent_brush = create_solid_brush(dc, self.theme.caret)?;
+            let div_brush = create_solid_brush(dc, self.theme.divider)?;
+            let sel_fill = create_solid_brush(dc, self.theme.selection_fill)?;
+            let sel_border = create_solid_brush(dc, self.theme.selection_border)?;
+
+            let header_rect = RectF::new(
+                cap.left + 20.0,
+                cap.top + 10.0,
+                cap.right - 20.0,
+                cap.top + 42.0,
+            );
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
@@ -1259,21 +1210,17 @@ impl LiquidGlassRenderer {
                 1.0,
                 None,
             );
-        }
 
-        let (start_idx, visible_rows) = state.settings.visible_window();
-        let rects = compute_settings_row_rects(cap, visible_rows.len());
-        for (i, (row_rect, row)) in rects.iter().zip(visible_rows.iter()).enumerate() {
-            let abs_idx = start_idx + i;
-            if abs_idx == state.settings.selected {
-                let rr = to_rounded_rect(*row_rect, 12.0);
-                unsafe {
+            let (start_idx, visible_rows) = state.settings.visible_window();
+            let rects = compute_settings_row_rects(cap, visible_rows.len());
+            for (i, (row_rect, row)) in rects.iter().zip(visible_rows.iter()).enumerate() {
+                let abs_idx = start_idx + i;
+                if abs_idx == state.settings.selected {
+                    let rr = to_rounded_rect(*row_rect, 12.0);
                     dc.FillRoundedRectangle(&rr, &sel_fill);
                     dc.DrawRoundedRectangle(&rr, &sel_border, 0.8, None);
                 }
-            }
-            let title_w = (row_rect.width() - 160.0).max(80.0);
-            unsafe {
+                let title_w = (row_rect.width() - 160.0).max(80.0);
                 draw_single_line(
                     &self.dwrite_factory,
                     dc,
@@ -1299,12 +1246,10 @@ impl LiquidGlassRenderer {
                     RectF::from_xywh(row_rect.right - 140.0, row_rect.top + 14.0, 128.0, 20.0),
                 )?;
             }
-        }
 
-        if state.settings.rows.len() > visible_rows.len()
-            && let (Some(first_row), Some(last_row)) = (rects.first(), rects.last())
-        {
-            unsafe {
+            if state.settings.rows.len() > visible_rows.len()
+                && let (Some(first_row), Some(last_row)) = (rects.first(), rects.last())
+            {
                 draw_scrollbar_thumb(
                     dc,
                     cap.right - 6.5,
@@ -1315,15 +1260,13 @@ impl LiquidGlassRenderer {
                     start_idx,
                 )?;
             }
-        }
 
-        let footer = RectF::new(
-            cap.left + 20.0,
-            cap.bottom - 26.0,
-            cap.right - 20.0,
-            cap.bottom - 6.0,
-        );
-        unsafe {
+            let footer = RectF::new(
+                cap.left + 20.0,
+                cap.bottom - 26.0,
+                cap.right - 20.0,
+                cap.bottom - 6.0,
+            );
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
@@ -1358,9 +1301,10 @@ unsafe fn draw_scrollbar_thumb(
     let progress = (scroll_offset as f32 / max_offset).clamp(0.0, 1.0);
     let thumb_y = track_top + (track_h - thumb_h) * progress;
 
-    let thumb_brush = unsafe { create_solid_brush(dc, ColorRgba::from_rgb8(20, 28, 42, 0.22))? };
-    let rect = RectF::from_xywh(x, thumb_y, 3.0, thumb_h);
+    // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
     unsafe {
+        let thumb_brush = create_solid_brush(dc, ColorRgba::from_rgb8(20, 28, 42, 0.22))?;
+        let rect = RectF::from_xywh(x, thumb_y, 3.0, thumb_h);
         dc.FillRoundedRectangle(&to_rounded_rect(rect, 1.5), &thumb_brush);
     }
     Ok(())
@@ -1640,6 +1584,7 @@ fn create_d3d11_device() -> ZephResult<ID3D11Device> {
     }
 
     let mut warp_dev: Option<ID3D11Device> = None;
+    // SAFETY: 硬件加速不可用时安全回退 Microsoft Basic Render (WARP) 软件光栅化管线。
     unsafe {
         D3D11CreateDevice(
             None,
@@ -1725,8 +1670,9 @@ unsafe fn draw_single_line(
     rect: RectF,
 ) -> ZephResult<()> {
     let wide: Vec<u16> = text.encode_utf16().collect();
-    let layout = unsafe { factory.CreateTextLayout(&wide, fmt, rect.width(), rect.height())? };
+    // SAFETY: 调用方已保证 factory、dc、fmt、brush 均为同一线程有效 COM 对象且 dc 处于 BeginDraw 周期内。
     unsafe {
+        let layout = factory.CreateTextLayout(&wide, fmt, rect.width(), rect.height())?;
         dc.DrawTextLayout(
             Vector2 {
                 x: rect.left,
@@ -1757,6 +1703,7 @@ unsafe fn create_solid_brush(
     dc: &ID2D1DeviceContext,
     color: ColorRgba,
 ) -> ZephResult<ID2D1SolidColorBrush> {
+    // SAFETY: 调用方已保证 dc 为有效 D2D 设备上下文。
     Ok(unsafe { dc.CreateSolidColorBrush(&to_d2d_color(color), None)? })
 }
 
@@ -1777,19 +1724,20 @@ unsafe fn create_vertical_gradient(
             color: to_d2d_color(bottom_color),
         },
     ];
-    let collection = unsafe {
-        ID2D1RenderTarget::CreateGradientStopCollection(
-            dc,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?
-    };
     let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
         startPoint: Vector2 { x: 0.0, y: top },
         endPoint: Vector2 { x: 0.0, y: bottom },
     };
-    Ok(unsafe { dc.CreateLinearGradientBrush(&props, None, &collection)? })
+    // SAFETY: 调用方已保证 dc 为有效 D2D 设备上下文，stops 为栈上固定 2 元素数组。
+    unsafe {
+        let collection = ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        Ok(dc.CreateLinearGradientBrush(&props, None, &collection)?)
+    }
 }
 
 const fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
@@ -1836,6 +1784,7 @@ mod tests {
     struct TestComGuard;
     impl Drop for TestComGuard {
         fn drop(&mut self) {
+            // SAFETY: 与测试线程内 CoInitializeEx 成对释放 COM STA。
             unsafe {
                 CoUninitialize();
             }
@@ -1847,6 +1796,7 @@ mod tests {
         if !is_windows_11_or_newer() {
             return;
         }
+        // SAFETY: 测试线程独立初始化 COM STA。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }

@@ -388,7 +388,10 @@ fn build_volume_table(letter: char) -> Option<VolumeTable> {
         if res.is_err() || bytes_out <= 8 {
             break;
         }
-        enum_data.StartFileReferenceNumber = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let Some(&next_frn_bytes) = buf.first_chunk::<8>() else {
+            break;
+        };
+        enum_data.StartFileReferenceNumber = u64::from_le_bytes(next_frn_bytes);
         parse_usn_records(&buf[8..bytes_out as usize], |rec, name| {
             let frn = rec.FileReferenceNumber & FRN_MASK_48;
             let parent_frn = rec.ParentFileReferenceNumber & FRN_MASK_48;
@@ -446,7 +449,7 @@ fn read_usn_changes(letter: char, journal_id: u64, start_usn: i64) -> Option<(i6
         return None;
     }
 
-    let next_usn = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+    let next_usn = i64::from_le_bytes(*buf.first_chunk::<8>()?);
     let mut deltas = Vec::new();
     parse_usn_records(&buf[8..bytes_out as usize], |rec, name| {
         let frn = rec.FileReferenceNumber & FRN_MASK_48;

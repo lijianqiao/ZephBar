@@ -257,6 +257,7 @@ fn get_window_process_basename(hwnd: HWND) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 512];
     let mut len = buf.len() as u32;
+    // SAFETY: handle 为有效进程句柄，buf 与 len 指向栈上 512 个 u16 的可写缓冲区。
     let ok = unsafe {
         QueryFullProcessImageNameW(
             handle,

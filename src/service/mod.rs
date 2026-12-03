@@ -12,7 +12,7 @@ mod pipe_server;
 mod usn;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::NO_ERROR;
@@ -43,7 +43,7 @@ const SERVICE_DISPLAY: &str = "ZephBar 极速全盘索引服务 (只读)";
 const SERVICE_DESC: &str = "为 ZephBar 提供本地 NTFS MFT/USN Journal 只读文件名索引加速服务，不访问网络、剪贴板或文件内容。";
 
 static SERVICE_STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-static mut SERVICE_STATUS_HANDLE_RAW: isize = 0;
+static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
 
 /// 当前系统服务安装与运行状态（供设置面板展示）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,9 +234,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     else {
         return;
     };
-    unsafe {
-        SERVICE_STATUS_HANDLE_RAW = status_handle.0 as isize;
-    }
+    SERVICE_STATUS_HANDLE_RAW.store(status_handle.0 as isize, Ordering::Release);
 
     report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR.0);
 
@@ -261,8 +259,7 @@ unsafe extern "system" fn service_ctrl_handler(
         if let Some(flag) = SERVICE_STOP_FLAG.get() {
             flag.store(true, Ordering::Release);
         }
-        // SAFETY: 仅在 service_main 设置后的句柄上更新停止状态，并用一次短连接唤醒阻塞中的 ConnectNamedPipe。
-        let raw = unsafe { SERVICE_STATUS_HANDLE_RAW };
+        let raw = SERVICE_STATUS_HANDLE_RAW.load(Ordering::Acquire);
         if raw != 0 {
             report_service_status(
                 SERVICE_STATUS_HANDLE(raw as *mut c_void),

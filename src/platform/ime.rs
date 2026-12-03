@@ -130,6 +130,7 @@ pub fn cancel_composition(hwnd: HWND) {
 /// 读取指定 `IME_COMPOSITION_STRING` 对应的 UTF-16 字符串
 unsafe fn read_imm_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> Option<String> {
     // 第一次调用传入 None 获取所需字节长度
+    // SAFETY: 调用方已保证 himc 处于 ImmGetContext..ImmReleaseContext 有效生命周期内；首次传 None 只查询字节长度。
     let byte_len = unsafe { ImmGetCompositionStringW(himc, index, None, 0) };
     if byte_len <= 0 {
         return Some(String::new());
@@ -137,6 +138,7 @@ unsafe fn read_imm_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> Option<S
 
     let u16_len = (byte_len as usize).div_ceil(2);
     let mut buf = vec![0u16; u16_len];
+    // SAFETY: buf 已按查询到的字节长度向上取整分配足够连续 u16 空间，写入长度上限严格传 u16_len * 2。
     let written = unsafe {
         ImmGetCompositionStringW(
             himc,
@@ -148,6 +150,6 @@ unsafe fn read_imm_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> Option<S
     if written <= 0 {
         return Some(String::new());
     }
-    let valid_u16 = (written as usize) / 2;
+    let valid_u16 = ((written as usize) / 2).min(buf.len());
     Some(String::from_utf16_lossy(&buf[..valid_u16]))
 }
