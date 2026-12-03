@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::error::{ZephError, ZephResult};
+use crate::error::ZephResult;
 
 /// 剪贴板条目类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,11 +85,9 @@ impl StorageDb {
     /// 打开磁盘数据库并自动初始化表结构
     pub fn open(path: &Path) -> ZephResult<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| ZephError::Init(format!("创建数据库目录失败: {e}")))?;
+            fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .map_err(|e| ZephError::Init(format!("打开 SQLite 失败: {e}")))?;
+        let conn = Connection::open(path)?;
         let db = Self { conn };
         db.init_schema()?;
         Ok(db)
@@ -98,17 +96,15 @@ impl StorageDb {
     /// 打开内存数据库（供单元测试使用）
     #[cfg(test)]
     pub fn open_in_memory() -> ZephResult<Self> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| ZephError::Init(format!("创建内存 SQLite 失败: {e}")))?;
+        let conn = Connection::open_in_memory()?;
         let db = Self { conn };
         db.init_schema()?;
         Ok(db)
     }
 
     fn init_schema(&self) -> ZephResult<()> {
-        self.conn
-            .execute_batch(
-                "
+        self.conn.execute_batch(
+            "
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
 
@@ -137,16 +133,14 @@ impl StorageDb {
                 CREATE INDEX IF NOT EXISTS idx_clip_order
                     ON clipboard_items (pinned DESC, updated_at DESC);
                 ",
-            )
-            .map_err(|e| ZephError::Init(format!("初始化数据库结构失败: {e}")))?;
+        )?;
         Ok(())
     }
 
     /// 迁移目录前合拢 WAL 日志，避免落盘不一致
     pub fn checkpoint_truncate(&self) -> ZephResult<()> {
         self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| ZephError::Init(format!("WAL 检查点失败: {e}")))?;
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
@@ -158,18 +152,16 @@ impl StorageDb {
         now_ts: i64,
     ) -> ZephResult<()> {
         let norm_prefix = query_prefix.trim().to_lowercase();
-        self.conn
-            .execute(
-                "
+        self.conn.execute(
+            "
                 INSERT INTO frecency_stats (query_prefix, target_id, hit_count, last_used_ts)
                 VALUES (?1, ?2, 1, ?3)
                 ON CONFLICT(query_prefix, target_id) DO UPDATE SET
                     hit_count = hit_count + 1,
                     last_used_ts = excluded.last_used_ts
                 ",
-                params![norm_prefix, target_id, now_ts],
-            )
-            .map_err(|e| ZephError::Init(format!("写入 Frecency 失败: {e}")))?;
+            params![norm_prefix, target_id, now_ts],
+        )?;
         Ok(())
     }
 
@@ -203,9 +195,8 @@ impl StorageDb {
 
     /// 写入或去重刷新剪贴板条目，返回其行 ID
     pub fn upsert_clipboard_item(&self, item: &NewClipItem, now_ts: i64) -> ZephResult<i64> {
-        self.conn
-            .execute(
-                "
+        self.conn.execute(
+            "
                 INSERT INTO clipboard_items
                     (kind, content_hash, text_content, preview_text, image_path, image_bytes, color_hex, pinned, created_at, updated_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)
@@ -213,27 +204,23 @@ impl StorageDb {
                     preview_text = excluded.preview_text,
                     updated_at = excluded.updated_at
                 ",
-                params![
-                    item.kind.as_str(),
-                    item.content_hash,
-                    item.text_content,
-                    item.preview_text,
-                    item.image_path,
-                    item.image_bytes as i64,
-                    item.color_hex,
-                    now_ts,
-                ],
-            )
-            .map_err(|e| ZephError::Init(format!("写入剪贴板条目失败: {e}")))?;
+            params![
+                item.kind.as_str(),
+                item.content_hash,
+                item.text_content,
+                item.preview_text,
+                item.image_path,
+                item.image_bytes as i64,
+                item.color_hex,
+                now_ts,
+            ],
+        )?;
 
-        let id: i64 = self
-            .conn
-            .query_row(
-                "SELECT id FROM clipboard_items WHERE content_hash = ?1",
-                params![item.content_hash],
-                |row| row.get(0),
-            )
-            .map_err(|e| ZephError::Init(format!("查询剪贴板 ID 失败: {e}")))?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM clipboard_items WHERE content_hash = ?1",
+            params![item.content_hash],
+            |row| row.get(0),
+        )?;
         Ok(id)
     }
 
@@ -298,19 +285,16 @@ impl StorageDb {
                 params![id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(|e| ZephError::Init(format!("读取置顶状态失败: {e}")))?;
+            .optional()?;
 
         let Some(prev) = current else {
             return Ok(false);
         };
         let next = if prev == 0 { 1 } else { 0 };
-        self.conn
-            .execute(
-                "UPDATE clipboard_items SET pinned = ?1 WHERE id = ?2",
-                params![next, id],
-            )
-            .map_err(|e| ZephError::Init(format!("更新置顶失败: {e}")))?;
+        self.conn.execute(
+            "UPDATE clipboard_items SET pinned = ?1 WHERE id = ?2",
+            params![next, id],
+        )?;
         Ok(next != 0)
     }
 
@@ -322,13 +306,11 @@ impl StorageDb {
                 params![id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(|e| ZephError::Init(format!("查询图片路径失败: {e}")))?
+            .optional()?
             .flatten();
 
         self.conn
-            .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
-            .map_err(|e| ZephError::Init(format!("删除剪贴板条目失败: {e}")))?;
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
         Ok(img)
     }
 
@@ -336,20 +318,16 @@ impl StorageDb {
     pub fn clear_unpinned_clipboard(&self) -> ZephResult<Vec<String>> {
         let mut imgs = Vec::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT image_path FROM clipboard_items WHERE pinned = 0 AND image_path IS NOT NULL")
-                .map_err(|e| ZephError::Init(format!("查询未置顶图片失败: {e}")))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| ZephError::Init(format!("读取未置顶图片失败: {e}")))?;
+            let mut stmt = self.conn.prepare(
+                "SELECT image_path FROM clipboard_items WHERE pinned = 0 AND image_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for p in rows.flatten() {
                 imgs.push(p);
             }
         }
         self.conn
-            .execute("DELETE FROM clipboard_items WHERE pinned = 0", [])
-            .map_err(|e| ZephError::Init(format!("清空未置顶剪贴板失败: {e}")))?;
+            .execute("DELETE FROM clipboard_items WHERE pinned = 0", [])?;
         Ok(imgs)
     }
 
@@ -399,19 +377,16 @@ impl StorageDb {
         if total_img_bytes as u64 > max_image_bytes {
             let mut candidates = Vec::new();
             {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT id, image_path, image_bytes FROM clipboard_items WHERE pinned = 0 AND kind = 'image' ORDER BY updated_at ASC")
-                    .map_err(|e| ZephError::Init(format!("查询图片 LRU 失败: {e}")))?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(|e| ZephError::Init(format!("迭代图片 LRU 失败: {e}")))?;
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, image_path, image_bytes FROM clipboard_items WHERE pinned = 0 AND kind = 'image' ORDER BY updated_at ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
                 for row in rows.flatten() {
                     candidates.push(row);
                 }
@@ -421,8 +396,7 @@ impl StorageDb {
                     break;
                 }
                 self.conn
-                    .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
-                    .map_err(|e| ZephError::Init(format!("删除超限图片记录失败: {e}")))?;
+                    .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
                 if let Some(p) = img {
                     removed_images.push(p);
                 }
@@ -441,15 +415,10 @@ impl StorageDb {
     ) -> ZephResult<()> {
         let mut ids = Vec::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare(select_sql)
-                .map_err(|e| ZephError::Init(format!("准备清理查询失败: {e}")))?;
-            let rows = stmt
-                .query_map(p, |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .map_err(|e| ZephError::Init(format!("执行清理查询失败: {e}")))?;
+            let mut stmt = self.conn.prepare(select_sql)?;
+            let rows = stmt.query_map(p, |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
             for (id, img) in rows.flatten() {
                 ids.push(id);
                 if let Some(path) = img {
@@ -459,8 +428,7 @@ impl StorageDb {
         }
         for id in ids {
             self.conn
-                .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
-                .map_err(|e| ZephError::Init(format!("清理过期记录失败: {e}")))?;
+                .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
         }
         Ok(())
     }

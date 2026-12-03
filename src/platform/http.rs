@@ -22,7 +22,7 @@ struct HInternetGuard(*mut core::ffi::c_void);
 impl HInternetGuard {
     fn from_raw(ptr: *mut core::ffi::c_void, err_msg: &str) -> ZephResult<Self> {
         if ptr.is_null() {
-            Err(ZephError::Init(err_msg.to_string()))
+            Err(ZephError::Network(err_msg.to_string()))
         } else {
             Ok(Self(ptr))
         }
@@ -70,7 +70,7 @@ pub fn http_request(
     // SAFETY: WinHttpCrackUrl 将拆解后的主机名与路径写入固定有效缓冲区。
     unsafe {
         WinHttpCrackUrl(&url_wide[..url_wide.len() - 1], 0, &raw mut uc)
-            .map_err(|e| ZephError::Init(format!("解析 URL 失败: {e}")))?;
+            .map_err(|e| ZephError::Network(format!("解析 URL 失败: {e}")))?;
     }
 
     let is_https = uc.nScheme.0 == 2; // INTERNET_SCHEME_HTTPS == 2
@@ -143,9 +143,9 @@ pub fn http_request(
         };
 
         WinHttpSendRequest(request.0, hdr_opt, body_ptr, body_len, body_len, 0)
-            .map_err(|e| ZephError::Init(format!("发送 HTTP 请求失败: {e}")))?;
+            .map_err(|e| ZephError::Network(format!("发送 HTTP 请求失败: {e}")))?;
         WinHttpReceiveResponse(request.0, core::ptr::null_mut())
-            .map_err(|e| ZephError::Init(format!("接收 HTTP 响应失败: {e}")))?;
+            .map_err(|e| ZephError::Network(format!("接收 HTTP 响应失败: {e}")))?;
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;

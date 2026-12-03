@@ -105,7 +105,7 @@ impl ConfigStore {
     pub fn load_or_create(path: PathBuf) -> ZephResult<Self> {
         if path.is_file() {
             let raw = fs::read_to_string(&path)
-                .map_err(|e| ZephError::Init(format!("读取配置 {} 失败: {e}", path.display())))?;
+                .map_err(|e| ZephError::Config(format!("读取配置 {} 失败: {e}", path.display())))?;
             let config: AppConfig = toml::from_str(&raw).unwrap_or_default();
             let last_modified = read_mtime(&path);
             return Ok(Self {
@@ -157,12 +157,12 @@ impl ConfigStore {
 fn write_toml(path: &Path, config: &AppConfig) -> ZephResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| ZephError::Init(format!("创建配置目录失败: {e}")))?;
+            .map_err(|e| ZephError::Config(format!("创建配置目录失败: {e}")))?;
     }
     let text = toml::to_string_pretty(config)
-        .map_err(|e| ZephError::Init(format!("序列化配置失败: {e}")))?;
+        .map_err(|e| ZephError::Config(format!("序列化配置失败: {e}")))?;
     fs::write(path, text)
-        .map_err(|e| ZephError::Init(format!("写入配置 {} 失败: {e}", path.display())))?;
+        .map_err(|e| ZephError::Config(format!("写入配置 {} 失败: {e}", path.display())))?;
     Ok(())
 }
 

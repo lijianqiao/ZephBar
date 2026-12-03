@@ -259,7 +259,7 @@ pub fn translate_online(
 ) -> ZephResult<OnlineTranslation> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err(ZephError::Init("翻译内容为空".to_string()));
+        return Err(ZephError::Config("翻译内容为空".to_string()));
     }
 
     let is_cjk = trimmed
@@ -271,7 +271,7 @@ pub fn translate_online(
         TranslateRoute::FreePublic => translate_free_public(trimmed, is_cjk),
         TranslateRoute::CloudApi => {
             let Some(api_key) = maybe_key else {
-                return Err(ZephError::Init(
+                return Err(ZephError::Config(
                     "当前已锁定云端翻译，请先在设置中导入 API Key 或切回自动/免费模式".to_string(),
                 ));
             };
@@ -293,7 +293,7 @@ fn translate_via_mymemory(text: &str, is_cjk: bool) -> ZephResult<OnlineTranslat
     );
     let resp = http_request("GET", &url, &[], None, 8000)?;
     if resp.status >= 400 {
-        return Err(ZephError::Init(format!("MyMemory HTTP {}", resp.status)));
+        return Err(ZephError::Network(format!("MyMemory HTTP {}", resp.status)));
     }
     let translated = parse_mymemory_response(&resp.body)?;
     Ok(OnlineTranslation {
@@ -311,7 +311,7 @@ fn translate_cloud_api(
     api_key: &str,
 ) -> ZephResult<OnlineTranslation> {
     if api_url.trim().is_empty() {
-        return Err(ZephError::Init("未配置在线翻译 API 地址".to_string()));
+        return Err(ZephError::Config("未配置在线翻译 API 地址".to_string()));
     }
 
     if provider.eq_ignore_ascii_case("deepl") {
@@ -333,7 +333,7 @@ fn translate_cloud_api(
             8000,
         )?;
         if resp.status >= 400 {
-            return Err(ZephError::Init(format!("DeepL HTTP {}", resp.status)));
+            return Err(ZephError::Network(format!("DeepL HTTP {}", resp.status)));
         }
         return Ok(OnlineTranslation {
             text: parse_deepl_response(&resp.body)?,
@@ -368,7 +368,7 @@ fn translate_cloud_api(
         10_000,
     )?;
     if resp.status >= 400 {
-        return Err(ZephError::Init(format!("翻译接口 HTTP {}", resp.status)));
+        return Err(ZephError::Network(format!("翻译接口 HTTP {}", resp.status)));
     }
     Ok(OnlineTranslation {
         text: parse_openai_response(&resp.body)?,
@@ -394,23 +394,25 @@ pub fn percent_encode(input: &str) -> String {
 
 pub fn parse_mymemory_response(body: &str) -> ZephResult<String> {
     let val: Value = serde_json::from_str(body)
-        .map_err(|e| ZephError::Init(format!("解析 MyMemory 响应失败: {e}")))?;
+        .map_err(|e| ZephError::Network(format!("解析 MyMemory 响应失败: {e}")))?;
     let status_ok = match val.get("responseStatus") {
         Some(Value::Number(n)) => n.as_u64() == Some(200),
         Some(Value::String(s)) => s == "200",
         _ => false,
     };
     if !status_ok {
-        return Err(ZephError::Init("MyMemory 响应状态非 200".to_string()));
+        return Err(ZephError::Network("MyMemory 响应状态非 200".to_string()));
     }
     let raw = val
         .pointer("/responseData/translatedText")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZephError::Init("MyMemory 响应缺少译文".to_string()))?;
+        .ok_or_else(|| ZephError::Network("MyMemory 响应缺少译文".to_string()))?;
     if raw.contains("QUERY LENGTH LIMIT") {
-        return Err(ZephError::Init("文本超过免费接口单次长度上限".to_string()));
+        return Err(ZephError::Network(
+            "文本超过免费接口单次长度上限".to_string(),
+        ));
     }
     Ok(decode_basic_html_entities(raw))
 }
@@ -434,14 +436,14 @@ pub fn refresh_exchange_rates(cache_path: &Path) -> ZephResult<RateTable> {
         6000,
     )?;
     if resp.status >= 400 {
-        return Err(ZephError::Init(format!("汇率接口 HTTP {}", resp.status)));
+        return Err(ZephError::Network(format!("汇率接口 HTTP {}", resp.status)));
     }
     let val: Value = serde_json::from_str(&resp.body)
-        .map_err(|e| ZephError::Init(format!("解析汇率 JSON 失败: {e}")))?;
+        .map_err(|e| ZephError::Network(format!("解析汇率 JSON 失败: {e}")))?;
     let rates_obj = val
         .get("rates")
         .and_then(Value::as_object)
-        .ok_or_else(|| ZephError::Init("汇率响应缺少 rates 字段".to_string()))?;
+        .ok_or_else(|| ZephError::Network("汇率响应缺少 rates 字段".to_string()))?;
 
     let mut map = HashMap::new();
     for (cur, v) in rates_obj {
@@ -464,33 +466,32 @@ pub fn refresh_exchange_rates(cache_path: &Path) -> ZephResult<RateTable> {
     };
 
     if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| ZephError::Init(format!("创建汇率缓存目录失败: {e}")))?;
+        fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(&table)
-        .map_err(|e| ZephError::Init(format!("序列化汇率失败: {e}")))?;
-    fs::write(cache_path, text).map_err(|e| ZephError::Init(format!("保存汇率缓存失败: {e}")))?;
+        .map_err(|e| ZephError::Config(format!("序列化汇率失败: {e}")))?;
+    fs::write(cache_path, text)?;
     Ok(table)
 }
 
 pub fn parse_openai_response(body: &str) -> ZephResult<String> {
     let val: Value = serde_json::from_str(body)
-        .map_err(|e| ZephError::Init(format!("解析翻译响应失败: {e}")))?;
+        .map_err(|e| ZephError::Network(format!("解析翻译响应失败: {e}")))?;
     val.pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZephError::Init("翻译响应缺少译文内容".to_string()))
+        .ok_or_else(|| ZephError::Network("翻译响应缺少译文内容".to_string()))
 }
 
 pub fn parse_deepl_response(body: &str) -> ZephResult<String> {
     let val: Value = serde_json::from_str(body)
-        .map_err(|e| ZephError::Init(format!("解析 DeepL 响应失败: {e}")))?;
+        .map_err(|e| ZephError::Network(format!("解析 DeepL 响应失败: {e}")))?;
     val.pointer("/translations/0/text")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZephError::Init("DeepL 响应缺少译文".to_string()))
+        .ok_or_else(|| ZephError::Network("DeepL 响应缺少译文".to_string()))
 }
 
 fn write_seed_dictionary(path: &Path) -> ZephResult<()> {

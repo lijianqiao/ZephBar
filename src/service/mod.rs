@@ -80,21 +80,21 @@ pub fn run_service() -> ZephResult<()> {
     // SAFETY: 符合 Windows SCM 服务主入口约定，由服务控制管理器调度进入 service_main。
     unsafe {
         StartServiceCtrlDispatcherW(table.as_ptr())
-            .map_err(|e| ZephError::Init(format!("启动 SCM 服务分发器失败: {e}")))?;
+            .map_err(|e| ZephError::Service(format!("启动 SCM 服务分发器失败: {e}")))?;
     }
     Ok(())
 }
 
 /// `--install-service` 提权命令：创建或更新 `ZephIndexSvc` 并设置自动延迟启动且立即拉起
 pub fn install_service() -> ZephResult<()> {
-    let exe_path = std::env::current_exe()
-        .map_err(|e| ZephError::Init(format!("获取当前程序路径失败: {e}")))?;
+    let exe_path = std::env::current_exe()?;
     let bin_cmd = format!("\"{}\" --service", exe_path.display());
 
     // SAFETY: 在提权进程内操作本地 SCM 创建或配置只读索引服务。
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
-            .map_err(|e| ZephError::Init(format!("打开服务控制管理器失败（需管理员权限）: {e}")))?;
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS).map_err(|e| {
+            ZephError::Service(format!("打开服务控制管理器失败（需管理员权限）: {e}"))
+        })?;
         let scm_guard = ScHandleGuard(scm);
 
         let name_h = HSTRING::from(SERVICE_NAME);
@@ -118,7 +118,7 @@ pub fn install_service() -> ZephResult<()> {
                     None, // LocalSystem (SYSTEM)
                     None,
                 )
-                .map_err(|e| ZephError::Init(format!("创建系统服务失败: {e}")))?
+                .map_err(|e| ZephError::Service(format!("创建系统服务失败: {e}")))?
             }
         };
         let svc_guard = ScHandleGuard(svc);
@@ -151,8 +151,9 @@ pub fn install_service() -> ZephResult<()> {
 pub fn uninstall_service() -> ZephResult<()> {
     // SAFETY: 在提权进程内停止并从 SCM 移除服务。
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
-            .map_err(|e| ZephError::Init(format!("打开服务控制管理器失败（需管理员权限）: {e}")))?;
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS).map_err(|e| {
+            ZephError::Service(format!("打开服务控制管理器失败（需管理员权限）: {e}"))
+        })?;
         let scm_guard = ScHandleGuard(scm);
 
         let name_h = HSTRING::from(SERVICE_NAME);
@@ -172,7 +173,7 @@ pub fn uninstall_service() -> ZephResult<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         DeleteService(svc_guard.0)
-            .map_err(|e| ZephError::Init(format!("删除系统服务失败: {e}")))?;
+            .map_err(|e| ZephError::Service(format!("删除系统服务失败: {e}")))?;
     }
     Ok(())
 }
@@ -204,8 +205,7 @@ pub fn query_service_status() -> ServiceStateKind {
 
 /// 普通权限 UI 通过一次 UAC 授权拉起安装或卸载服务子进程
 pub fn request_elevated_service_action(install: bool) -> ZephResult<()> {
-    let exe = std::env::current_exe()
-        .map_err(|e| ZephError::Init(format!("获取当前可执行文件路径失败: {e}")))?;
+    let exe = std::env::current_exe()?;
     let exe_h = HSTRING::from(exe.as_os_str());
     let arg_h = HSTRING::from(if install {
         "--install-service"
@@ -216,7 +216,7 @@ pub fn request_elevated_service_action(install: bool) -> ZephResult<()> {
     let hinst =
         unsafe { ShellExecuteW(None, w!("runas"), &exe_h, &arg_h, PCWSTR::null(), SW_HIDE) };
     if (hinst.0 as usize) <= 32 {
-        return Err(ZephError::Init("已取消或未能启动管理员授权".to_string()));
+        return Err(ZephError::Service("已取消或未能启动管理员授权".to_string()));
     }
     Ok(())
 }

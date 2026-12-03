@@ -23,6 +23,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use crate::error::ZephError;
 use crate::platform::SingleInstanceGuard;
 use crate::platform::window::{enable_per_monitor_dpi_v2, init_dispatcher_queue};
+use crate::storage::logger::log_error;
 
 /// COM STA 生命周期守卫，确保退出时配对调用 `CoUninitialize`
 struct ComStaGuard;
@@ -51,19 +52,19 @@ fn main() {
         match mode_arg.as_str() {
             "--service" => {
                 if let Err(err) = service::run_service() {
-                    eprintln!("ZephIndexSvc 运行失败: {err}");
+                    log_error("service", &format!("ZephIndexSvc 运行失败: {err}"));
                 }
                 return;
             }
             "--install-service" => {
                 if let Err(err) = service::install_service() {
-                    eprintln!("安装服务失败: {err}");
+                    log_error("service", &format!("安装服务失败: {err}"));
                 }
                 return;
             }
             "--uninstall-service" => {
                 if let Err(err) = service::uninstall_service() {
-                    eprintln!("卸载服务失败: {err}");
+                    log_error("service", &format!("卸载服务失败: {err}"));
                 }
                 return;
             }
@@ -76,7 +77,7 @@ fn main() {
     let _com_guard = match ComStaGuard::init() {
         Ok(g) => g,
         Err(err) => {
-            eprintln!("COM 初始化失败: {err}");
+            log_error("startup", &format!("COM 初始化失败: {err}"));
             return;
         }
     };
@@ -89,7 +90,7 @@ fn main() {
             return;
         }
         Err(err) => {
-            eprintln!("单实例锁初始化失败: {err}");
+            log_error("startup", &format!("单实例锁初始化失败: {err}"));
             return;
         }
     };
@@ -97,12 +98,15 @@ fn main() {
     let _dispatcher_queue = match init_dispatcher_queue() {
         Ok(dq) => dq,
         Err(err) => {
-            eprintln!("WinRT DispatcherQueue 初始化失败: {err}");
+            log_error(
+                "startup",
+                &format!("WinRT DispatcherQueue 初始化失败: {err}"),
+            );
             return;
         }
     };
 
     if let Err(err) = app::run() {
-        eprintln!("ZephBar 运行异常: {err}");
+        log_error("runtime", &format!("ZephBar 运行异常: {err}"));
     }
 }
