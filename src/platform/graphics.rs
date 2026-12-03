@@ -1252,7 +1252,7 @@ impl LiquidGlassRenderer {
             draw_single_line(
                 &self.dwrite_factory,
                 dc,
-                &format!("确认执行高危脚本「{title}」？Enter 确认 · Esc 取消"),
+                &format!("确认执行「{title}」？Enter 确认 · Esc 取消"),
                 &self.fmt_action,
                 &self.brushes.confirm_fg,
                 bar,

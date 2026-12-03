@@ -15,6 +15,7 @@ pub mod hotkey;
 pub mod http;
 pub mod ime;
 pub mod process;
+pub mod system_ops;
 pub mod tray;
 pub mod wic;
 pub mod window;

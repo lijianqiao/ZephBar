@@ -150,10 +150,18 @@ impl TextInputState {
         }
     }
 
-    #[cfg(test)]
     pub fn selected_text(&self) -> Option<&str> {
         let (start, end) = self.selection_byte_range()?;
         Some(&self.text[start..end])
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let (start, end) = self.selection_byte_range()?;
+        let cut = self.text[start..end].to_string();
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.anchor = None;
+        Some(cut)
     }
 
     pub fn set_composition(&mut self, text: String, cursor_chars: usize) {

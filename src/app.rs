@@ -18,9 +18,9 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
     VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
-    VK_SHIFT, VK_TAB, VK_UP,
+    VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -37,11 +37,12 @@ use crate::core::calc::RateTable;
 use crate::core::clipboard_mgr::{
     ContextSuggestion, RecentClipboardContext, persist_clipboard_payload,
 };
+use crate::core::devtools::format_remaining_secs;
 use crate::core::files::TieredFileSearch;
 use crate::core::quick_note::{QuickNoteEntry, append_quick_note, read_recent_notes};
 use crate::core::router::{
     ItemAction, MODE_BAR_TABS, SearchContext, SearchItem, SearchMode, SubActionKind,
-    run_search_fast, supplement_file_results,
+    SystemCommandKind, run_search_fast, supplement_file_results,
 };
 use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts};
 use crate::core::translate::{
@@ -69,6 +70,10 @@ use crate::platform::hotkey::{
 use crate::platform::ime;
 use crate::platform::is_windows_11_or_newer;
 use crate::platform::process::ProcessOutput;
+use crate::platform::system_ops::{
+    activate_window, empty_recycle_bin, local_utc_offset_secs, lock_workstation, play_timer_chime,
+    shutdown_or_restart, suspend_sleep, terminate_process_by_pid, toggle_system_mute,
+};
 use crate::platform::tray::{TrayAction, TrayIcon, WM_APP_TRAY};
 use crate::platform::window::{
     PillIdleWindow, QpcClock, ToastWindow, WM_APP_PILL_CLICK, create_main_window, hide_window,
@@ -97,17 +102,28 @@ const TIMER_IDLE_TRIM: usize = 3;
 const TIMER_TOAST_HIDE: usize = 4;
 /// 定时器 ID：翻译模式停顿 300ms 防抖触发在线请求
 const TIMER_TRANSLATE_DEBOUNCE: usize = 5;
+/// 定时器 ID：灵动岛倒计时秒级检查（仅存在活跃倒计时时挂载，归零立即销毁）
+const TIMER_COUNTDOWN_TICK: usize = 6;
 
 /// 自定义消息：Search Worker 异步检索完成
 const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
 /// 自定义消息：IO 线程池异步任务完成
 const WM_APP_IO_DONE: u32 = 0x8000 + 0x31;
 
+struct ActiveTimer {
+    id: u64,
+    label: String,
+    deadline_unix: i64,
+}
+
 struct SearchRequest {
     generation: u64,
     mode: SearchMode,
     query: String,
     now_ts: i64,
+    tz_offset_secs: i64,
+    own_hwnd_raw: isize,
+    active_timers: Vec<(u64, String, u64)>,
     recent_context: Option<ContextSuggestion>,
     rem_base_px: f32,
     rates: RateTable,
@@ -200,6 +216,9 @@ struct AppContext {
     suppress_blur_hide: bool,
     /// 记录 Win32 主窗口当前是否处于真实可见态，防止状态机先置 Hidden 导致跳过 `ShowWindow(SW_HIDE)`
     window_shown: bool,
+    tz_offset_secs: i64,
+    active_timers: Vec<ActiveTimer>,
+    next_timer_id: u64,
 
     paths: AppPaths,
     config_store: ConfigStore,
@@ -251,6 +270,9 @@ impl AppContext {
             pending_translate_query: None,
             suppress_blur_hide: false,
             window_shown: false,
+            tz_offset_secs: local_utc_offset_secs(),
+            active_timers: Vec::new(),
+            next_timer_id: 1,
             paths,
             config_store,
             db,
@@ -462,10 +484,35 @@ impl AppContext {
     }
 
     fn show_toast(&mut self, message: &str) {
+        self.show_toast_for(message, 1500);
+    }
+
+    fn show_toast_for(&mut self, message: &str, duration_ms: u32) {
         if let Some(toast) = &mut self.toast {
             let dpi = toast.reposition_and_show();
             let _ = render_toast_layered_window(toast.hwnd, message, dpi, 255);
-            self.set_timer(TIMER_TOAST_HIDE, 1500);
+            self.set_timer(TIMER_TOAST_HIDE, duration_ms);
+        }
+    }
+
+    fn on_countdown_tick(&mut self) {
+        let now = now_unix_secs();
+        let mut expired: Vec<String> = Vec::new();
+        self.active_timers.retain(|t| {
+            if now >= t.deadline_unix {
+                expired.push(t.label.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if self.active_timers.is_empty() {
+            self.kill_timer(TIMER_COUNTDOWN_TICK);
+        }
+        if !expired.is_empty() {
+            play_timer_chime();
+            let joined = expired.join("、");
+            self.show_toast_for(&format!("时间到：{joined}"), 4500);
         }
     }
 
@@ -540,11 +587,22 @@ impl AppContext {
                 } else {
                     None
                 };
+                let active_timers = self
+                    .active_timers
+                    .iter()
+                    .map(|t| {
+                        let rem = (t.deadline_unix - now_ts).max(0) as u64;
+                        (t.id, t.label.clone(), rem)
+                    })
+                    .collect();
                 let _ = self.search_tx.send(SearchRequest {
                     generation,
                     mode,
                     query,
                     now_ts,
+                    tz_offset_secs: self.tz_offset_secs,
+                    own_hwnd_raw: self.hwnd.0 as isize,
+                    active_timers,
                     recent_context,
                     rem_base_px,
                     rates: self.rates.clone(),
@@ -1033,6 +1091,76 @@ impl AppContext {
                     self.show_toast(&format!("已删除自定义指令 /{trigger}"));
                 }
             }
+            ItemAction::SystemCommand { kind, title, .. } => {
+                let res: ZephResult<()> = match kind {
+                    SystemCommandKind::Lock => lock_workstation(),
+                    SystemCommandKind::Sleep => suspend_sleep(),
+                    SystemCommandKind::Shutdown => shutdown_or_restart(false),
+                    SystemCommandKind::Restart => shutdown_or_restart(true),
+                    SystemCommandKind::EmptyRecycleBin => empty_recycle_bin(),
+                    SystemCommandKind::ToggleMute => {
+                        toggle_system_mute();
+                        Ok(())
+                    }
+                    SystemCommandKind::OpenHosts => {
+                        let hosts = PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts");
+                        reveal_in_explorer(&hosts)
+                    }
+                    SystemCommandKind::OpenEnvVars => std::process::Command::new("rundll32.exe")
+                        .args(["sysdm.cpl,EditEnvironmentVariables"])
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| ZephError::Init(format!("打开环境变量面板失败: {e}"))),
+                };
+                match res {
+                    Ok(()) => {
+                        if matches!(
+                            kind,
+                            SystemCommandKind::EmptyRecycleBin | SystemCommandKind::ToggleMute
+                        ) {
+                            self.show_toast(&format!("{title} 已执行"));
+                        }
+                    }
+                    Err(err) => self.show_toast(&format!("{err}")),
+                }
+            }
+            ItemAction::StartTimer { secs, label } => {
+                let id = self.next_timer_id;
+                self.next_timer_id = self.next_timer_id.wrapping_add(1);
+                let deadline_unix = now_unix_secs().saturating_add(secs as i64);
+                let was_empty = self.active_timers.is_empty();
+                self.active_timers.push(ActiveTimer {
+                    id,
+                    label: label.clone(),
+                    deadline_unix,
+                });
+                if was_empty {
+                    self.set_timer(TIMER_COUNTDOWN_TICK, 1000);
+                }
+                self.show_toast(&format!(
+                    "已开始：{label}（{}）",
+                    format_remaining_secs(secs)
+                ));
+            }
+            ItemAction::CancelTimer(id) => {
+                let before = self.active_timers.len();
+                self.active_timers.retain(|t| t.id != id);
+                if self.active_timers.is_empty() {
+                    self.kill_timer(TIMER_COUNTDOWN_TICK);
+                }
+                if self.active_timers.len() != before {
+                    self.show_toast("已取消倒计时");
+                }
+            }
+            ItemAction::SwitchWindow { hwnd, title } => {
+                if let Err(err) = activate_window(hwnd) {
+                    self.show_toast(&format!("切换「{title}」失败: {err}"));
+                }
+            }
+            ItemAction::KillProcess { pid, name, .. } => match terminate_process_by_pid(pid) {
+                Ok(()) => self.show_toast(&format!("已结束进程 {name} (PID {pid})")),
+                Err(err) => self.show_toast(&format!("{err}")),
+            },
             ItemAction::SwitchMode { .. } | ItemAction::PrefillInput(_) => {}
         }
     }
@@ -1552,6 +1680,45 @@ impl AppContext {
             self.apply_effect(UiEffect::Redraw);
             return;
         }
+        if ctrl && vk == VK_C.0 {
+            let copied = self
+                .state
+                .input
+                .selected_text()
+                .map(str::to_string)
+                .or_else(|| {
+                    self.state
+                        .results
+                        .get(self.state.selected_index)
+                        .map(|item| item.title.clone())
+                });
+            if let Some(text) = copied
+                && !text.is_empty()
+                && set_clipboard_text(&text).is_ok()
+            {
+                self.show_toast("已复制到剪贴板");
+            }
+            return;
+        }
+        if ctrl && vk == VK_X.0 {
+            if let Some(cut) = self.state.input.cut_selection() {
+                let _ = set_clipboard_text(&cut);
+                let effect = self.state.on_query_changed();
+                self.apply_effect(effect);
+            }
+            return;
+        }
+        if ctrl && vk == VK_V.0 {
+            if let Some(text) = get_clipboard_text()
+                && !text.is_empty()
+            {
+                let single_line = text.replace(['\r', '\n'], " ");
+                self.state.input.insert_str(&single_line);
+                let effect = self.state.on_query_changed();
+                self.apply_effect(effect);
+            }
+            return;
+        }
 
         // Ctrl + 1 ~ Ctrl + 5 随时一键直达顶部模式选择条（搜索/计算/翻译/指令/速记）
         if ctrl && (0x31..=0x35).contains(&vk) {
@@ -1924,6 +2091,10 @@ pub fn run() -> ZephResult<()> {
                     frecency: &frecency,
                     rem_base_px: req.rem_base_px,
                     rates: &req.rates,
+                    now_ts: req.now_ts,
+                    tz_offset_secs: req.tz_offset_secs,
+                    own_hwnd_raw: req.own_hwnd_raw,
+                    active_timers: &req.active_timers,
                     limit: 30,
                 };
 
@@ -2273,6 +2444,7 @@ unsafe extern "system" fn main_wnd_proc(
                         });
                     }
                 }
+                TIMER_COUNTDOWN_TICK => ctx.on_countdown_tick(),
                 _ => {}
             }
             LRESULT(0)

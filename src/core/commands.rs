@@ -7,12 +7,25 @@
 //! 3. 支持 `/add <指令名> [名称] <网址或路径>` 快捷创建自定义指令与 `/del <指令名>` 删除；
 //!    当网址模板包含 `{q}` 时，空参自动回退根域名打开首页，带参则执行标准百分号 URL 编码后直达搜索页。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
+use windows::Win32::Foundation::HWND;
+
+use crate::core::devtools::{
+    base64_decode, base64_encode, evaluate_timestamp_query, format_json_pretty_and_compact,
+    format_remaining_secs, format_uuid_v4, generate_strong_password, parse_timer_args,
+    url_decode_text, url_encode_text,
+};
 use crate::core::fuzzy::fuzzy_match_score;
-use crate::core::router::{ItemAction, SearchItem, SearchMode, SubActionItem, SubActionKind};
-use crate::core::scripts::{ScriptEntry, ScriptMode};
+use crate::core::router::{
+    ItemAction, SearchContext, SearchItem, SearchMode, SubActionItem, SubActionKind,
+    SystemCommandKind,
+};
+use crate::core::scripts::ScriptMode;
+use crate::platform::clipboard::get_clipboard_text;
+use crate::platform::system_ops::{
+    enumerate_switchable_windows, fill_os_random, find_port_owners, query_local_ipv4_addresses,
+};
 use crate::storage::config::CustomCommandConfig;
 
 /// 对查询词执行 RFC 3986 兼容的 UTF-8 百分号编码（用于拼接网页搜索 URL）
@@ -209,6 +222,11 @@ enum BuiltinSlashKind {
         engine_name: &'static str,
     },
     Direct(DirectBuiltin),
+    System {
+        kind: SystemCommandKind,
+        confirm: bool,
+    },
+    PrefillArg,
     AddCustom,
     DelCustom,
 }
@@ -382,28 +400,267 @@ const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashSpec] = &[
         tag: "系统",
         kind: BuiltinSlashKind::Direct(DirectBuiltin::ClearClipboard),
     },
+    BuiltinSlashSpec {
+        trigger: "timer",
+        title: "灵动岛倒计时提醒",
+        description: "用法：/timer 15m 泡茶 或 /timer 90s（到点顶部玻璃胶囊提示）",
+        keywords: "timer countdown daojishi 倒计时 定时 番茄钟 提醒",
+        tag: "工具",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "w",
+        title: "快速切换已打开窗口",
+        description: "输入 /w 关键字 模糊匹配桌面所有打开窗口并一键聚焦",
+        keywords: "w win window chuangkou 窗口 切换",
+        tag: "工具",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "port",
+        title: "端口占用查杀",
+        description: "用法：/port 8080（或直接输入 :8080），毫秒级查进程并一键结束",
+        keywords: "port duankou kill 端口 占用 进程 杀进程",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "ts",
+        title: "时间戳与日期互转",
+        description: "用法：/ts now 或 /ts 1733212800 或 /ts 2026-12-03 16:00:00",
+        keywords: "ts time timestamp shijianchuo 时间戳 日期",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "uuid",
+        title: "生成 UUID v4",
+        description: "基于系统加密随机源即时生成标准 UUID，回车复制",
+        keywords: "uuid guid suiji 随机 唯一标识",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "pwd",
+        title: "生成高强度随机密码",
+        description: "默认 16 位（可指定长度如 /pwd 24），回车直接复制",
+        keywords: "pwd password mima 密码 随机密码",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "json",
+        title: "格式化剪贴板 JSON",
+        description: "自动读取剪贴板或行内 JSON，回车复制美化结果，Tab 全文预览",
+        keywords: "json format meihua 格式化 美化 压缩",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "b64",
+        title: "Base64 编码",
+        description: "用法：/b64 文本（留空则自动编码剪贴板文本）",
+        keywords: "b64 base64 encode 编码",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "b64d",
+        title: "Base64 解码",
+        description: "用法：/b64d 密文（留空则自动解码剪贴板内容）",
+        keywords: "b64d base64 decode 解码",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "url",
+        title: "URL 百分号编码",
+        description: "用法：/url 文本（留空则自动编码剪贴板文本）",
+        keywords: "url urlencode 编码",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "urld",
+        title: "URL 百分号解码",
+        description: "用法：/urld 链接（留空则自动解码剪贴板文本）",
+        keywords: "urld urldecode 解码",
+        tag: "开发",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "ip",
+        title: "查看本机局域网 IPv4",
+        description: "列出本机全部有效网卡 IPv4 地址，回车直接复制",
+        keywords: "ip ipv4 network wangluo 本机 地址 网卡",
+        tag: "系统",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
+        trigger: "lock",
+        title: "锁定电脑屏幕",
+        description: "立即锁定当前 Windows 会话（等同 Win+L）",
+        keywords: "lock suoping 锁屏 锁定",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::Lock,
+            confirm: false,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "sleep",
+        title: "系统进入睡眠",
+        description: "立即让电脑进入低功耗睡眠状态",
+        keywords: "sleep shuimian 睡眠 休眠 待机",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::Sleep,
+            confirm: false,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "mute",
+        title: "切换系统静音",
+        description: "一键静音或恢复系统音量",
+        keywords: "mute volume jingyin 静音 音量",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::ToggleMute,
+            confirm: false,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "hosts",
+        title: "定位系统 hosts 文件",
+        description: "在资源管理器中选中 C:\\Windows\\System32\\drivers\\etc\\hosts",
+        keywords: "hosts dns 域名",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::OpenHosts,
+            confirm: false,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "env",
+        title: "打开系统环境变量面板",
+        description: "直接呼出 Windows 环境变量编辑对话框",
+        keywords: "env path huanjingbianliang 环境变量",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::OpenEnvVars,
+            confirm: false,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "trash",
+        title: "清空回收站",
+        description: "清空全部盘符回收站（执行前进行二次确认防误触）",
+        keywords: "trash recycle huishouzhan 回收站 清空",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::EmptyRecycleBin,
+            confirm: true,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "restart",
+        title: "重启电脑",
+        description: "立即重启 Windows（执行前进行二次确认防误触）",
+        keywords: "restart reboot chongqi 重启",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::Restart,
+            confirm: true,
+        },
+    },
+    BuiltinSlashSpec {
+        trigger: "shutdown",
+        title: "关闭电脑",
+        description: "立即关闭 Windows（执行前进行二次确认防误触）",
+        keywords: "shutdown poweroff guanji 关机",
+        tag: "系统",
+        kind: BuiltinSlashKind::System {
+            kind: SystemCommandKind::Shutdown,
+            confirm: true,
+        },
+    },
 ];
 
+/// 查询指定端口的占用进程并构造成候选卡片（供 `/port 8080` 与 `:8080` 共用）
+pub fn build_port_lookup_items(port: u16) -> Vec<SearchItem> {
+    let owners = find_port_owners(port);
+    if owners.is_empty() {
+        return vec![SearchItem {
+            id: format!("port:free:{port}"),
+            title: format!("端口 {port} 当前未被占用"),
+            subtitle: "TCP / UDP 本地监听表中无活跃记录".to_string(),
+            tag: "端口".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(port.to_string()),
+            sub_actions: Vec::new(),
+        }];
+    }
+    owners
+        .into_iter()
+        .enumerate()
+        .map(|(idx, o)| SearchItem {
+            id: format!("port:{}:{}:{}", o.proto, o.port, o.pid),
+            title: format!("{}  (PID {})", o.process_name, o.pid),
+            subtitle: format!(
+                "{} {}:{} [{}] · 回车结束进程（二次确认）· Tab 复制 PID",
+                o.proto, o.local_addr, o.port, o.state
+            ),
+            tag: "端口".to_string(),
+            score: 4000 - idx as i32 * 10,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::KillProcess {
+                pid: o.pid,
+                name: o.process_name.clone(),
+                confirm: true,
+            },
+            sub_actions: vec![SubActionItem {
+                label: format!("复制 PID ({})", o.pid),
+                action: SubActionKind::CopyPath(o.pid.to_string()),
+            }],
+        })
+        .collect()
+}
+
 /// 处理以 `/` 开头的斜杠指令查询：支持空 `/` 全量菜单、关键词过滤、带参执行与用户自定义指令
-pub fn query_slash_commands(
-    raw_query: &str,
-    custom_commands: &[CustomCommandConfig],
-    scripts: &[ScriptEntry],
-    frecency: &HashMap<String, i32>,
-    limit: usize,
-) -> Vec<SearchItem> {
+pub fn query_slash_commands(raw_query: &str, ctx: &SearchContext<'_>) -> Vec<SearchItem> {
+    let custom_commands = ctx.custom_commands;
+    let scripts = ctx.scripts;
+    let frecency = ctx.frecency;
+    let limit = ctx.limit;
+
     let body = raw_query.trim().strip_prefix('/').unwrap_or("");
     let (cmd_token, arg_opt) = match body.split_once(char::is_whitespace) {
         Some((head, tail)) => (head.trim(), Some(tail.trim())),
         None => (body.trim(), None),
     };
 
-    // 带空格进入「指令参数态」：精准分发到对应指令处理
+    // 1. 对无需空格即可直接出实时结果的工具指令（如 `/uuid`、`/pwd`、`/json`、`/ip`、`/ts`、`/w`、`/timer`）精准即时响应
+    let lower_tok = cmd_token.to_ascii_lowercase();
+    if arg_opt.is_none()
+        && matches!(
+            lower_tok.as_str(),
+            "uuid" | "pwd" | "json" | "ip" | "ts" | "w" | "timer" | "b64" | "b64d" | "url" | "urld"
+        )
+    {
+        let instant = dispatch_slash_with_args(&lower_tok, "", ctx);
+        if !instant.is_empty() {
+            return instant;
+        }
+    }
+
+    // 2. 带空格进入「指令参数态」：精准分发到对应指令处理
     if let Some(arg) = arg_opt
         && !cmd_token.is_empty()
     {
-        let direct_items =
-            dispatch_slash_with_args(cmd_token, arg, custom_commands, scripts, frecency);
+        let direct_items = dispatch_slash_with_args(cmd_token, arg, ctx);
         if !direct_items.is_empty() {
             return direct_items;
         }
@@ -508,6 +765,18 @@ pub fn query_slash_commands(
                 }],
             ),
             BuiltinSlashKind::Direct(d) => (direct_builtin_action(d), Vec::new()),
+            BuiltinSlashKind::System { kind, confirm } => (
+                ItemAction::SystemCommand {
+                    kind,
+                    title: spec.title.to_string(),
+                    confirm,
+                },
+                Vec::new(),
+            ),
+            BuiltinSlashKind::PrefillArg => (
+                ItemAction::PrefillInput(format!("/{} ", spec.trigger)),
+                Vec::new(),
+            ),
             BuiltinSlashKind::AddCustom => {
                 (ItemAction::PrefillInput("/add ".to_string()), Vec::new())
             }
@@ -588,11 +857,132 @@ pub fn query_slash_commands(
 fn dispatch_slash_with_args(
     cmd_token: &str,
     arg: &str,
-    custom_commands: &[CustomCommandConfig],
-    scripts: &[ScriptEntry],
-    frecency: &HashMap<String, i32>,
+    ctx: &SearchContext<'_>,
 ) -> Vec<SearchItem> {
+    let custom_commands = ctx.custom_commands;
+    let scripts = ctx.scripts;
+    let frecency = ctx.frecency;
     let lower = cmd_token.to_ascii_lowercase();
+
+    // 0. 实时交互工具指令（timer / w / port / ts / uuid / pwd / json / b64 / url / ip）
+    match lower.as_str() {
+        "timer" => return build_timer_items(arg, ctx.active_timers),
+        "w" => return build_window_switch_items(arg, ctx.own_hwnd_raw, ctx.limit),
+        "port" => {
+            let clean = arg.trim().trim_start_matches(':');
+            return if let Ok(port) = clean.parse::<u16>()
+                && port > 0
+            {
+                build_port_lookup_items(port)
+            } else {
+                vec![SearchItem {
+                    id: "slash:port:hint".to_string(),
+                    title: "请输入端口号（如 /port 8080）".to_string(),
+                    subtitle: "毫秒级查询 TCP/UDP 占用进程并支持二次确认结束".to_string(),
+                    tag: "端口".to_string(),
+                    score: 3000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::PrefillInput("/port ".to_string()),
+                    sub_actions: Vec::new(),
+                }]
+            };
+        }
+        "ts" => {
+            let hits = evaluate_timestamp_query(arg, ctx.now_ts, ctx.tz_offset_secs);
+            if !hits.is_empty() {
+                return hits
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (val, desc))| SearchItem {
+                        id: format!("slash:ts:{idx}"),
+                        title: val.clone(),
+                        subtitle: desc,
+                        tag: "时间".to_string(),
+                        score: 4000 - idx as i32 * 10,
+                        color_rgba: None,
+                        pinned: false,
+                        action: ItemAction::CopyText(val),
+                        sub_actions: Vec::new(),
+                    })
+                    .collect();
+            }
+            return vec![SearchItem {
+                id: "slash:ts:hint".to_string(),
+                title: "时间戳格式未识别".to_string(),
+                subtitle: "支持 /ts now、10/13 位时间戳或 YYYY-MM-DD HH:MM:SS".to_string(),
+                tag: "时间".to_string(),
+                score: 3000,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::PrefillInput("/ts ".to_string()),
+                sub_actions: Vec::new(),
+            }];
+        }
+        "uuid" => {
+            let mut buf = [0u8; 16];
+            let _ = fill_os_random(&mut buf);
+            let uuid_lower = format_uuid_v4(buf);
+            let uuid_upper = uuid_lower.to_uppercase();
+            let uuid_simple = uuid_lower.replace('-', "");
+            return vec![
+                SearchItem {
+                    id: "slash:uuid:lower".to_string(),
+                    title: uuid_lower.clone(),
+                    subtitle: "UUID v4（标准小写）· 回车复制".to_string(),
+                    tag: "UUID".to_string(),
+                    score: 4000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(uuid_lower),
+                    sub_actions: Vec::new(),
+                },
+                SearchItem {
+                    id: "slash:uuid:upper".to_string(),
+                    title: uuid_upper.clone(),
+                    subtitle: "UUID v4（大写）· 回车复制".to_string(),
+                    tag: "UUID".to_string(),
+                    score: 3900,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(uuid_upper),
+                    sub_actions: Vec::new(),
+                },
+                SearchItem {
+                    id: "slash:uuid:simple".to_string(),
+                    title: uuid_simple.clone(),
+                    subtitle: "UUID v4（无连字符 32 位）· 回车复制".to_string(),
+                    tag: "UUID".to_string(),
+                    score: 3800,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(uuid_simple),
+                    sub_actions: Vec::new(),
+                },
+            ];
+        }
+        "pwd" => {
+            let len = arg.trim().parse::<usize>().unwrap_or(16).clamp(8, 64);
+            let mut buf = vec![0u8; len];
+            let _ = fill_os_random(&mut buf);
+            let pwd = generate_strong_password(len, &buf);
+            return vec![SearchItem {
+                id: "slash:pwd:gen".to_string(),
+                title: pwd.clone(),
+                subtitle: format!("{len} 位加密随机强密码 · 回车复制（可输入 /pwd 24 指定长度）"),
+                tag: "密码".to_string(),
+                score: 4000,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::CopyText(pwd),
+                sub_actions: Vec::new(),
+            }];
+        }
+        "json" => return build_json_items(arg),
+        "b64" | "b64d" | "url" | "urld" => return build_codec_items(&lower, arg),
+        "ip" => return build_ip_items(),
+        _ => {}
+    }
 
     // 1. `/add <指令名> [名称] <网址或路径>`
     if lower == "add" {
@@ -745,7 +1135,26 @@ fn dispatch_slash_with_args(
                     sub_actions: Vec::new(),
                 }];
             }
-            BuiltinSlashKind::AddCustom | BuiltinSlashKind::DelCustom => {}
+            BuiltinSlashKind::System { kind, confirm } => {
+                return vec![SearchItem {
+                    id: format!("slash:sys:{lower}"),
+                    title: format!("/{}  {}", spec.trigger, spec.title),
+                    subtitle: spec.description.to_string(),
+                    tag: spec.tag.to_string(),
+                    score: 4000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::SystemCommand {
+                        kind,
+                        title: spec.title.to_string(),
+                        confirm,
+                    },
+                    sub_actions: Vec::new(),
+                }];
+            }
+            BuiltinSlashKind::PrefillArg
+            | BuiltinSlashKind::AddCustom
+            | BuiltinSlashKind::DelCustom => {}
         }
     }
 
@@ -797,6 +1206,298 @@ fn direct_builtin_action(d: DirectBuiltin) -> ItemAction {
     }
 }
 
+fn build_timer_items(arg: &str, active_timers: &[(u64, String, u64)]) -> Vec<SearchItem> {
+    let mut out = Vec::new();
+    if let Some((secs, label)) = parse_timer_args(arg) {
+        out.push(SearchItem {
+            id: format!("timer:start:{secs}"),
+            title: format!("启动倒计时：{}（{}）", label, format_remaining_secs(secs)),
+            subtitle: "回车开始静默计时，到点由顶部灵动岛微胶囊轻音提醒".to_string(),
+            tag: "倒计时".to_string(),
+            score: 4000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::StartTimer { secs, label },
+            sub_actions: Vec::new(),
+        });
+    } else if arg.is_empty() {
+        out.push(SearchItem {
+            id: "timer:quick:25m".to_string(),
+            title: "快速启动 25 分钟番茄专注倒计时".to_string(),
+            subtitle: "也可输入自定义时长，如 /timer 15m 泡茶 或 /timer 90s".to_string(),
+            tag: "倒计时".to_string(),
+            score: 3600,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::StartTimer {
+                secs: 25 * 60,
+                label: "专注番茄钟".to_string(),
+            },
+            sub_actions: Vec::new(),
+        });
+    } else {
+        out.push(SearchItem {
+            id: "timer:hint".to_string(),
+            title: "请输入有效时长，如 /timer 15m 泡茶".to_string(),
+            subtitle: "支持单位：h/时、m/分、s/秒（纯数字默认分钟）".to_string(),
+            tag: "倒计时".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput(format!("/timer {arg}")),
+            sub_actions: Vec::new(),
+        });
+    }
+
+    for (idx, (id, label, rem_secs)) in active_timers.iter().enumerate() {
+        out.push(SearchItem {
+            id: format!("timer:active:{id}"),
+            title: format!(
+                "进行中：{label}（剩余 {}）",
+                format_remaining_secs(*rem_secs)
+            ),
+            subtitle: "回车取消此倒计时".to_string(),
+            tag: "取消".to_string(),
+            score: 3200 - idx as i32 * 10,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CancelTimer(*id),
+            sub_actions: Vec::new(),
+        });
+    }
+    out
+}
+
+fn build_window_switch_items(arg: &str, own_hwnd_raw: isize, limit: usize) -> Vec<SearchItem> {
+    let own = HWND(own_hwnd_raw as *mut core::ffi::c_void);
+    let windows = enumerate_switchable_windows(own);
+    let needle = arg.trim();
+    let mut scored = Vec::new();
+
+    for (idx, w) in windows.into_iter().enumerate() {
+        let score = if needle.is_empty() {
+            3000 - idx as i32 * 10
+        } else {
+            let Some(s) = fuzzy_match_score(needle, &w.title)
+                .or_else(|| fuzzy_match_score(needle, &w.process_name))
+            else {
+                continue;
+            };
+            s + 200
+        };
+        let subtitle = if w.process_name.is_empty() {
+            "回车切换到此窗口".to_string()
+        } else {
+            format!("{} · 回车切换到此窗口", w.process_name)
+        };
+        scored.push(SearchItem {
+            id: format!("win:{}", w.hwnd),
+            title: w.title.clone(),
+            subtitle,
+            tag: "窗口".to_string(),
+            score,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::SwitchWindow {
+                hwnd: w.hwnd,
+                title: w.title,
+            },
+            sub_actions: Vec::new(),
+        });
+    }
+    scored.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
+    scored.truncate(limit);
+    if scored.is_empty() {
+        scored.push(SearchItem {
+            id: "win:empty".to_string(),
+            title: "未找到匹配的已打开窗口".to_string(),
+            subtitle: "输入 /w 后跟窗口标题或进程名筛选".to_string(),
+            tag: "窗口".to_string(),
+            score: 2000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput("/w ".to_string()),
+            sub_actions: Vec::new(),
+        });
+    }
+    scored
+}
+
+fn build_json_items(arg: &str) -> Vec<SearchItem> {
+    let source = if !arg.trim().is_empty() {
+        arg.trim().to_string()
+    } else if let Some(clip) = get_clipboard_text()
+        && !clip.trim().is_empty()
+    {
+        clip
+    } else {
+        return vec![SearchItem {
+            id: "json:empty".to_string(),
+            title: "剪贴板为空，请先复制 JSON 文本".to_string(),
+            subtitle: "或直接输入 /json {\"a\":1}".to_string(),
+            tag: "JSON".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput("/json ".to_string()),
+            sub_actions: Vec::new(),
+        }];
+    };
+
+    match format_json_pretty_and_compact(&source) {
+        Ok((pretty, compact)) => {
+            let line_count = pretty.lines().count();
+            vec![
+                SearchItem {
+                    id: "json:pretty".to_string(),
+                    title: format!("美化 JSON（{line_count} 行）· 回车复制"),
+                    subtitle: "按 Tab 可在灵动岛内嵌面板查看完整格式化结果".to_string(),
+                    tag: "JSON".to_string(),
+                    score: 4000,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(pretty.clone()),
+                    sub_actions: vec![SubActionItem {
+                        label: "展开美化全文".to_string(),
+                        action: SubActionKind::ShowPreview {
+                            title: "JSON 格式化预览".to_string(),
+                            text: pretty,
+                        },
+                    }],
+                },
+                SearchItem {
+                    id: "json:compact".to_string(),
+                    title: format!(
+                        "压缩为单行 JSON（{} 字符）· 回车复制",
+                        compact.chars().count()
+                    ),
+                    subtitle: compact.chars().take(80).collect(),
+                    tag: "JSON".to_string(),
+                    score: 3800,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(compact),
+                    sub_actions: Vec::new(),
+                },
+            ]
+        }
+        Err(err) => vec![SearchItem {
+            id: "json:err".to_string(),
+            title: "内容不是合法 JSON".to_string(),
+            subtitle: err,
+            tag: "JSON".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput("/json ".to_string()),
+            sub_actions: Vec::new(),
+        }],
+    }
+}
+
+fn build_codec_items(cmd: &str, arg: &str) -> Vec<SearchItem> {
+    let src = if !arg.trim().is_empty() {
+        arg.trim().to_string()
+    } else if let Some(clip) = get_clipboard_text()
+        && !clip.trim().is_empty()
+    {
+        clip.trim().to_string()
+    } else {
+        return vec![SearchItem {
+            id: format!("codec:{cmd}:empty"),
+            title: format!("请输入文本或先复制内容再运行 /{cmd}"),
+            subtitle: "支持行内参数与自动读取当前剪贴板文本".to_string(),
+            tag: "编码".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput(format!("/{cmd} ")),
+            sub_actions: Vec::new(),
+        }];
+    };
+
+    let (title, result) = match cmd {
+        "b64" => (
+            "Base64 编码结果 · 回车复制",
+            Ok(base64_encode(src.as_bytes())),
+        ),
+        "b64d" => (
+            "Base64 解码结果 · 回车复制",
+            base64_decode(&src)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| "输入不是有效的 UTF-8 Base64 字符串".to_string()),
+        ),
+        "url" => ("URL 编码结果 · 回车复制", Ok(url_encode_text(&src))),
+        "urld" => (
+            "URL 解码结果 · 回车复制",
+            url_decode_text(&src).ok_or_else(|| "输入包含无效的百分号编码序列".to_string()),
+        ),
+        _ => return Vec::new(),
+    };
+
+    match result {
+        Ok(text) => vec![SearchItem {
+            id: format!("codec:{cmd}:ok"),
+            title: text.clone(),
+            subtitle: title.to_string(),
+            tag: "编码".to_string(),
+            score: 4000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(text.clone()),
+            sub_actions: vec![SubActionItem {
+                label: "展开全文".to_string(),
+                action: SubActionKind::ShowPreview {
+                    title: format!("/{cmd} 结果"),
+                    text,
+                },
+            }],
+        }],
+        Err(err) => vec![SearchItem {
+            id: format!("codec:{cmd}:err"),
+            title: "解码失败".to_string(),
+            subtitle: err,
+            tag: "编码".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::PrefillInput(format!("/{cmd} ")),
+            sub_actions: Vec::new(),
+        }],
+    }
+}
+
+fn build_ip_items() -> Vec<SearchItem> {
+    let ips = query_local_ipv4_addresses();
+    if ips.is_empty() {
+        return vec![SearchItem {
+            id: "ip:none".to_string(),
+            title: "未检测到活跃局域网 IPv4 地址".to_string(),
+            subtitle: "请检查本机网络连接状态".to_string(),
+            tag: "网络".to_string(),
+            score: 3000,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText("127.0.0.1".to_string()),
+            sub_actions: Vec::new(),
+        }];
+    }
+    ips.into_iter()
+        .enumerate()
+        .map(|(idx, ip)| SearchItem {
+            id: format!("ip:{idx}"),
+            title: ip.clone(),
+            subtitle: "本机活跃局域网 IPv4 · 回车复制".to_string(),
+            tag: "网络".to_string(),
+            score: 4000 - idx as i32 * 10,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::CopyText(ip),
+            sub_actions: Vec::new(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,16 +1541,38 @@ mod tests {
 
     #[test]
     fn slash_dropdown_should_list_all_commands_and_override_with_custom() {
+        use std::collections::HashMap;
         let customs = vec![CustomCommandConfig {
             trigger: "bing".into(),
             title: "我的必应".into(),
             target: "https://cn.bing.com/search?q={q}".into(),
         }];
         let empty_frec = HashMap::new();
+        let rates = crate::core::calc::RateTable::default();
+        let ctx = SearchContext {
+            apps: &[],
+            scripts: &[],
+            custom_commands: &customs,
+            default_search_url: "https://www.bing.com/search?q={q}",
+            files: None,
+            clipboard_items: &[],
+            recent_notes: &[],
+            recent_context: None,
+            offline_dict: None,
+            online_translation: None,
+            frecency: &empty_frec,
+            rem_base_px: 16.0,
+            rates: &rates,
+            now_ts: 1_733_212_800,
+            tz_offset_secs: 28_800,
+            own_hwnd_raw: 0,
+            active_timers: &[],
+            limit: 30,
+        };
 
         // 输入 `/` 立即展示下拉指令清单，且自定义 /bing 覆盖同名内置指令
-        let all = query_slash_commands("/", &customs, &[], &empty_frec, 30);
-        assert!(all.len() >= 10);
+        let all = query_slash_commands("/", &ctx);
+        assert!(all.len() >= 15);
         let bing_hits: Vec<_> = all
             .iter()
             .filter(|i| i.title.starts_with("/bing "))
@@ -858,14 +1581,24 @@ mod tests {
         assert!(bing_hits[0].title.contains("我的必应"));
 
         // 中文/拼音模糊过滤 `/翻` 命中 `/tr`
-        let filtered = query_slash_commands("/翻", &customs, &[], &empty_frec, 10);
+        let filtered = query_slash_commands("/翻", &ctx);
         assert!(filtered.iter().any(|i| i.id == "slash:tr"));
 
         // 带参 `/bing rust` 直接构造编码搜索链接
-        let search_hit = query_slash_commands("/bing rust", &customs, &[], &empty_frec, 10);
+        let search_hit = query_slash_commands("/bing rust", &ctx);
         assert_eq!(
             search_hit[0].action,
             ItemAction::OpenUrl("https://cn.bing.com/search?q=rust".into())
+        );
+
+        // `/timer 10m 休息` 构造倒计时动作
+        let timer_hit = query_slash_commands("/timer 10m 休息", &ctx);
+        assert_eq!(
+            timer_hit[0].action,
+            ItemAction::StartTimer {
+                secs: 600,
+                label: "休息".into()
+            }
         );
     }
 }

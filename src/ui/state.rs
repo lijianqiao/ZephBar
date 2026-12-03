@@ -565,11 +565,13 @@ impl IslandState {
 
     pub fn on_key_enter(&mut self) -> UiEffect {
         if let Some(mut pending) = self.pending_confirm.take() {
-            if let ItemAction::RunScript {
-                ref mut confirm, ..
-            } = pending.action
-            {
-                *confirm = false;
+            match &mut pending.action {
+                ItemAction::RunScript { confirm, .. }
+                | ItemAction::SystemCommand { confirm, .. }
+                | ItemAction::KillProcess { confirm, .. } => {
+                    *confirm = false;
+                }
+                _ => {}
             }
             let stay_open_for_inline = matches!(
                 pending.action,
@@ -633,11 +635,29 @@ impl IslandState {
                         title,
                         confirm: true,
                         ..
+                    }
+                    | ItemAction::SystemCommand {
+                        title,
+                        confirm: true,
+                        ..
                     } => {
                         self.pending_confirm = Some(PendingScriptConfirm {
                             query_prefix,
                             item_id: item.id,
                             title: title.clone(),
+                            action: item.action,
+                        });
+                        return UiEffect::Redraw;
+                    }
+                    ItemAction::KillProcess {
+                        pid,
+                        name,
+                        confirm: true,
+                    } => {
+                        self.pending_confirm = Some(PendingScriptConfirm {
+                            query_prefix,
+                            item_id: item.id,
+                            title: format!("结束进程 {name} (PID {pid})"),
                             action: item.action,
                         });
                         return UiEffect::Redraw;

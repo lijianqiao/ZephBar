@@ -12,7 +12,10 @@ use std::sync::Arc;
 use crate::core::apps::{AppEntry, AppLaunchTarget};
 use crate::core::calc::{RateTable, evaluate_calc_mode_items, evaluate_query};
 use crate::core::clipboard_mgr::{ContextSuggestion, parse_hex_color};
-use crate::core::commands::{build_web_fallback_item, query_slash_commands};
+use crate::core::commands::{
+    build_port_lookup_items, build_web_fallback_item, query_slash_commands,
+};
+use crate::core::devtools::evaluate_timestamp_query;
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::{PreparedQuery, fuzzy_match_precomputed, fuzzy_match_score};
 use crate::core::quick_note::QuickNoteEntry;
@@ -82,6 +85,19 @@ impl SearchMode {
     }
 }
 
+/// 内置系统快捷控制指令类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemCommandKind {
+    Lock,
+    Sleep,
+    Shutdown,
+    Restart,
+    EmptyRecycleBin,
+    ToggleMute,
+    OpenHosts,
+    OpenEnvVars,
+}
+
 /// 候选条目的主键动作
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemAction {
@@ -124,6 +140,30 @@ pub enum ItemAction {
     SaveCustomCommand(CustomCommandConfig),
     /// 删除用户自定义 `/` 指令
     DeleteCustomCommand(String),
+    /// 系统快捷控制动作（高危动作带二次确认标志）
+    SystemCommand {
+        kind: SystemCommandKind,
+        title: String,
+        confirm: bool,
+    },
+    /// 启动灵动岛后台倒计时提醒
+    StartTimer {
+        secs: u64,
+        label: String,
+    },
+    /// 取消指定 ID 的活跃倒计时
+    CancelTimer(u64),
+    /// 将指定桌面窗口还原并前置聚焦
+    SwitchWindow {
+        hwnd: isize,
+        title: String,
+    },
+    /// 结束占用指定端口的进程（默认需二次确认）
+    KillProcess {
+        pid: u32,
+        name: String,
+        confirm: bool,
+    },
 }
 
 /// 选中条目的二级动作（按 Tab / Ctrl+Enter 展开）
@@ -198,6 +238,11 @@ pub struct SearchContext<'a> {
     pub frecency: &'a HashMap<String, i32>,
     pub rem_base_px: f32,
     pub rates: &'a RateTable,
+    pub now_ts: i64,
+    pub tz_offset_secs: i64,
+    pub own_hwnd_raw: isize,
+    /// 当前活跃倒计时快照：`(timer_id, label, remaining_secs)`
+    pub active_timers: &'a [(u64, String, u64)],
     pub limit: usize,
 }
 
@@ -294,19 +339,49 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
     // `/` 斜杠指令下拉菜单：即时列出所有内置与自定义指令（零文件扫描阻塞）
     if trimmed.starts_with('/') {
         return FastSearchResult {
-            items: query_slash_commands(
-                trimmed,
-                ctx.custom_commands,
-                ctx.scripts,
-                ctx.frecency,
-                ctx.limit,
-            ),
+            items: query_slash_commands(trimmed, ctx),
+            need_file_supplement: false,
+        };
+    }
+
+    // 快捷端口查杀语法：输入 `:8080` 直接反查端口占用进程
+    if let Some(port_str) = trimmed.strip_prefix(':')
+        && !port_str.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return FastSearchResult {
+            items: build_port_lookup_items(port),
             need_file_supplement: false,
         };
     }
 
     let mut results: Vec<SearchItem> = Vec::new();
     let mut has_calc_hit = false;
+
+    // 0. 时间戳快查：输入 `now` 或 10/13 位纯数字时间戳立即置顶转换结果
+    let is_ts_shortcut = trimmed.eq_ignore_ascii_case("now")
+        || ((trimmed.len() == 10 || trimmed.len() == 13)
+            && trimmed.bytes().all(|b| b.is_ascii_digit()));
+    if is_ts_shortcut {
+        let ts_hits = evaluate_timestamp_query(trimmed, ctx.now_ts, ctx.tz_offset_secs);
+        if !ts_hits.is_empty() {
+            has_calc_hit = true;
+            for (idx, (val, desc)) in ts_hits.into_iter().enumerate() {
+                results.push(SearchItem {
+                    id: format!("ts:{idx}"),
+                    title: val.clone(),
+                    subtitle: desc,
+                    tag: "时间".to_string(),
+                    score: 4900 - idx as i32 * 10,
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::CopyText(val),
+                    sub_actions: Vec::new(),
+                });
+            }
+        }
+    }
 
     // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶，且跳过全盘文件扫描做到 0ms 瞬出）
     if let Some(calc_out) = evaluate_query(trimmed, ctx.rem_base_px, ctx.rates) {
@@ -1098,6 +1173,10 @@ mod tests {
             frecency,
             rem_base_px: 16.0,
             rates,
+            now_ts: 1_733_212_800,
+            tz_offset_secs: 28_800,
+            own_hwnd_raw: 0,
+            active_timers: &[],
             limit: 8,
         }
     }
