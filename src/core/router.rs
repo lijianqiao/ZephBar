@@ -164,6 +164,10 @@ pub enum ItemAction {
         name: String,
         confirm: bool,
     },
+    /// 调用 Windows 原生离线 OCR 识别剪贴板截图（可选串联翻译引擎）
+    OcrClipboardImage {
+        translate: bool,
+    },
 }
 
 /// 选中条目的二级动作（按 Tab / Ctrl+Enter 展开）
@@ -314,6 +318,7 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
                     trimmed,
                     ctx.offline_dict,
                     ctx.online_translation,
+                    ctx.recent_context,
                     ctx.limit,
                 ),
                 need_file_supplement: false,
@@ -621,6 +626,31 @@ fn build_recent_context_items(
             });
             out
         }
+        ContextSuggestion::RecentImage => vec![
+            SearchItem {
+                id: "ctx:img:translate".to_string(),
+                title: "翻译刚截取的图片".to_string(),
+                subtitle: "检测到 10 秒内新截图 · Windows 原生离线 OCR 识图并自动翻译".to_string(),
+                tag: "识图".to_string(),
+                score: 3100,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::OcrClipboardImage { translate: true },
+                sub_actions: Vec::new(),
+            },
+            SearchItem {
+                id: "ctx:img:ocr".to_string(),
+                title: "提取刚截取图片中的文字 (OCR)".to_string(),
+                subtitle: "纯离线提取截图文字并直接复制到剪贴板".to_string(),
+                tag: "OCR".to_string(),
+                score: 3000,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::OcrClipboardImage { translate: false },
+                sub_actions: Vec::new(),
+            },
+        ],
+        ContextSuggestion::RecentFiles(_) => Vec::new(),
     }
 }
 
@@ -741,10 +771,27 @@ fn query_translate_items(
     query: &str,
     offline_dict: Option<&Arc<OfflineDictionary>>,
     online_translation: Option<(&str, &str, &str)>,
+    recent_context: Option<&ContextSuggestion>,
     limit: usize,
 ) -> Vec<SearchItem> {
     if query.is_empty() {
-        return Vec::new();
+        if matches!(recent_context, Some(ContextSuggestion::RecentImage)) {
+            return build_recent_context_items(recent_context, offline_dict);
+        }
+        return vec![SearchItem {
+            id: "tr:paste_img_hint".to_string(),
+            title: "翻译剪贴板截图（支持 Ctrl+V 直接粘贴图片）".to_string(),
+            subtitle: "截图后按 Ctrl+V 或回车即可用 Windows 原生 OCR 识图并翻译".to_string(),
+            tag: "识图".to_string(),
+            score: 2200,
+            color_rgba: None,
+            pinned: false,
+            action: ItemAction::OcrClipboardImage { translate: true },
+            sub_actions: vec![SubActionItem {
+                label: "仅提取图中文字 (OCR)".to_string(),
+                action: SubActionKind::OpenDefault,
+            }],
+        }];
     }
 
     let mut out = Vec::new();

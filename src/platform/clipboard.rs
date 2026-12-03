@@ -10,6 +10,7 @@
 //! 3. 支持读取 `CF_UNICODETEXT` 文本、`CF_HDROP` 文件列表及 `CF_BITMAP` 图片原始 BGRA 像素；
 //! 4. 选中历史回填时先写入剪贴板（保底必成功），归还焦点至原活跃窗口后通过 `SendInput` 尽力发送 `Ctrl+V`。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -37,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetForeg
 use windows::core::{PWSTR, w};
 
 use crate::error::{ZephError, ZephResult};
+use crate::platform::ocr::OcrImageSource;
 use crate::platform::wic::BgraImage;
 
 const CF_BITMAP_ID: u32 = 2;
@@ -185,6 +187,40 @@ pub fn get_clipboard_text() -> Option<String> {
     let _guard = ClipboardOpenGuard::open(None).ok()?;
     // SAFETY: 当前持有 ClipboardOpenGuard，剪贴板锁处于有效打开状态。
     unsafe { read_unicode_text_locked() }
+}
+
+/// 读取当前剪贴板中的截图位图（`CF_BITMAP`）或单个复制的图片文件路径（供截图翻译与 `/ocr` 使用）
+pub fn read_clipboard_image_source() -> Option<OcrImageSource> {
+    let _guard = ClipboardOpenGuard::open(None).ok()?;
+    // SAFETY: 均在持有 ClipboardOpenGuard 期间读取并立即拷贝到自有缓冲区。
+    unsafe {
+        if IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok()
+            && let Some(img) = read_bitmap_bgra_locked()
+        {
+            return Some(OcrImageSource::Bitmap(img));
+        }
+        if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok()
+            && let Some(files) = read_hdrop_files_locked()
+            && files.len() == 1
+        {
+            let pb = PathBuf::from(&files[0]);
+            if is_supported_image_ext(&pb) {
+                return Some(OcrImageSource::File(pb));
+            }
+        }
+    }
+    None
+}
+
+fn is_supported_image_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif"
+            )
+        })
 }
 
 /// 响应 `WM_CLIPBOARDUPDATE`：严格执行三道隐私防火墙后读取剪贴板载荷

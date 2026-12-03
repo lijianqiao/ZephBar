@@ -14,6 +14,7 @@ pub mod graphics;
 pub mod hotkey;
 pub mod http;
 pub mod ime;
+pub mod ocr;
 pub mod process;
 pub mod system_ops;
 pub mod tray;

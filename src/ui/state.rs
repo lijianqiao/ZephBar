@@ -83,6 +83,8 @@ pub struct IslandState {
     /// 内嵌多行文本预览标题与正文
     pub preview_title: String,
     pub preview_body: String,
+    /// 内嵌预览按 Enter 时覆盖复制的纯文本（例如截图翻译展示对照，但回车只复制干净译文）
+    pub preview_copy_override: Option<String>,
     /// 原生设置中心列表状态
     pub settings: SettingsState,
     /// 从已展开的搜索界面切入配置中心时记录返回路径，Esc / 返回箭头优先退回搜索框
@@ -114,6 +116,7 @@ impl IslandState {
             pending_confirm: None,
             preview_title: String::new(),
             preview_body: String::new(),
+            preview_copy_override: None,
             settings: SettingsState::default(),
             settings_return_to_search: false,
             dnd_enabled: true,
@@ -265,9 +268,20 @@ impl IslandState {
 
     /// 进入内嵌多行输出预览面板（脚本输出 / 长句翻译 / 剪贴板全文）
     pub fn show_inline_preview(&mut self, title: String, body: String) {
+        self.show_inline_preview_with_copy(title, body, None);
+    }
+
+    /// 进入内嵌预览并指定回车复制文本（为 None 时默认复制预览正文）
+    pub fn show_inline_preview_with_copy(
+        &mut self,
+        title: String,
+        body: String,
+        copy_override: Option<String>,
+    ) {
         self.pending_confirm = None;
         self.preview_title = title;
         self.preview_body = body;
+        self.preview_copy_override = copy_override;
         self.mode = IslandMode::InlinePreview;
         self.sync_spring_targets();
     }
@@ -598,7 +612,10 @@ impl IslandState {
                 .map(UiEffect::ExecuteSettings)
                 .unwrap_or(UiEffect::None),
             IslandMode::InlinePreview => {
-                let text = self.preview_body.clone();
+                let text = self
+                    .preview_copy_override
+                    .clone()
+                    .unwrap_or_else(|| self.preview_body.clone());
                 if text.is_empty() {
                     return UiEffect::None;
                 }
@@ -667,6 +684,7 @@ impl IslandState {
                         ..
                     }
                     | ItemAction::TriggerOnlineTranslate { .. }
+                    | ItemAction::OcrClipboardImage { .. }
                     | ItemAction::OpenSettings => {
                         return UiEffect::ExecuteItem {
                             query_prefix,

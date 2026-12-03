@@ -16,19 +16,24 @@ use crate::platform::wic::save_bgra_as_png;
 use crate::storage::db::{ClipKind, NewClipItem, StorageDb, now_unix_secs};
 use crate::ui::theme::ColorRgba;
 
-/// 最近 10 秒内复制短文本识别出的上下文意图
+/// 最近 10 秒内剪贴板捕获内容识别出的上下文意图
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextSuggestion {
     MathResult { expr: String, result: String },
     Url(String),
     EnglishWord(String),
+    RecentImage,
+    RecentFiles(Vec<String>),
 }
 
-/// 内存中缓存的最近一条剪贴板短文本（用于呼出瞬间 0ms 感知，无需扫其他窗口）
+/// 内存中缓存的最近一条剪贴板上下文快照（用于呼出瞬间 0ms 感知，无需扫其他窗口）
 #[derive(Debug, Clone, Default)]
 pub struct RecentClipboardContext {
     pub text: String,
     pub captured_at: i64,
+    pub last_image_at: i64,
+    pub last_files: Vec<String>,
+    pub last_files_at: i64,
 }
 
 impl RecentClipboardContext {
@@ -41,16 +46,41 @@ impl RecentClipboardContext {
         self.captured_at = now_ts;
     }
 
+    pub fn record_image(&mut self, now_ts: i64) {
+        self.last_image_at = now_ts;
+    }
+
+    pub fn record_files(&mut self, files: Vec<String>, now_ts: i64) {
+        if files.is_empty() {
+            return;
+        }
+        self.last_files = files;
+        self.last_files_at = now_ts;
+    }
+
     pub fn detect(
         &self,
         now_ts: i64,
         rem_base_px: f32,
         rates: &RateTable,
     ) -> Option<ContextSuggestion> {
-        if self.text.is_empty() || (now_ts - self.captured_at) > 10 {
+        let latest_ts = self
+            .captured_at
+            .max(self.last_image_at)
+            .max(self.last_files_at);
+        if latest_ts == 0 || (now_ts - latest_ts) > 10 {
             return None;
         }
-        detect_context_suggestion(&self.text, rem_base_px, rates)
+        if self.last_image_at == latest_ts && self.last_image_at > 0 {
+            return Some(ContextSuggestion::RecentImage);
+        }
+        if self.last_files_at == latest_ts && !self.last_files.is_empty() {
+            return Some(ContextSuggestion::RecentFiles(self.last_files.clone()));
+        }
+        if !self.text.is_empty() && self.captured_at == latest_ts {
+            return detect_context_suggestion(&self.text, rem_base_px, rates);
+        }
+        None
     }
 }
 

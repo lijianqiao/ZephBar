@@ -266,6 +266,14 @@ const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashSpec] = &[
         kind: BuiltinSlashKind::Mode(SearchMode::Translate),
     },
     BuiltinSlashSpec {
+        trigger: "ocr",
+        title: "截图取字 / 识图翻译",
+        description: "离线识别剪贴板截图文字并复制（输入 /ocr tr 识别并翻译）",
+        keywords: "ocr shitu quzi jietu 截图 取字 识图 文字识别",
+        tag: "识图",
+        kind: BuiltinSlashKind::PrefillArg,
+    },
+    BuiltinSlashSpec {
         trigger: "cc",
         title: "剪贴板历史流",
         description: "检索复制过的文本、颜色色块与图片，支持置顶防误删",
@@ -647,7 +655,18 @@ pub fn query_slash_commands(raw_query: &str, ctx: &SearchContext<'_>) -> Vec<Sea
     if arg_opt.is_none()
         && matches!(
             lower_tok.as_str(),
-            "uuid" | "pwd" | "json" | "ip" | "ts" | "w" | "timer" | "b64" | "b64d" | "url" | "urld"
+            "ocr"
+                | "uuid"
+                | "pwd"
+                | "json"
+                | "ip"
+                | "ts"
+                | "w"
+                | "timer"
+                | "b64"
+                | "b64d"
+                | "url"
+                | "urld"
         )
     {
         let instant = dispatch_slash_with_args(&lower_tok, "", ctx);
@@ -864,8 +883,39 @@ fn dispatch_slash_with_args(
     let frecency = ctx.frecency;
     let lower = cmd_token.to_ascii_lowercase();
 
-    // 0. 实时交互工具指令（timer / w / port / ts / uuid / pwd / json / b64 / url / ip）
+    // 0. 实时交互工具指令（ocr / timer / w / port / ts / uuid / pwd / json / b64 / url / ip）
     match lower.as_str() {
+        "ocr" => {
+            let wants_tr = arg.trim().eq_ignore_ascii_case("tr")
+                || arg.trim().eq_ignore_ascii_case("fy")
+                || arg.trim().contains("译");
+            let mut items = vec![
+                SearchItem {
+                    id: "slash:ocr:extract".to_string(),
+                    title: "提取剪贴板截图中的文字 (OCR)".to_string(),
+                    subtitle: "使用 Windows 原生离线 OCR 识别图片文字并复制".to_string(),
+                    tag: "OCR".to_string(),
+                    score: if wants_tr { 3800 } else { 4000 },
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::OcrClipboardImage { translate: false },
+                    sub_actions: Vec::new(),
+                },
+                SearchItem {
+                    id: "slash:ocr:translate".to_string(),
+                    title: "识别剪贴板截图并翻译".to_string(),
+                    subtitle: "离线提取截图文字后自动翻译，支持译文与原文对照".to_string(),
+                    tag: "识图".to_string(),
+                    score: if wants_tr { 4000 } else { 3800 },
+                    color_rgba: None,
+                    pinned: false,
+                    action: ItemAction::OcrClipboardImage { translate: true },
+                    sub_actions: Vec::new(),
+                },
+            ];
+            items.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
+            return items;
+        }
         "timer" => return build_timer_items(arg, ctx.active_timers),
         "w" => return build_window_switch_items(arg, ctx.own_hwnd_raw, ctx.limit),
         "port" => {

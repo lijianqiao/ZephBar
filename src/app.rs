@@ -52,7 +52,7 @@ use crate::error::{ZephError, ZephResult};
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::clipboard::{
     ClipboardListener, ClipboardPayload, capture_clipboard_payload, get_clipboard_text,
-    paste_text_to_previous_window, set_clipboard_text,
+    paste_text_to_previous_window, read_clipboard_image_source, set_clipboard_text,
 };
 use crate::platform::credential::{
     delete_translate_api_key, load_translate_api_key, save_translate_api_key,
@@ -69,6 +69,7 @@ use crate::platform::hotkey::{
 };
 use crate::platform::ime;
 use crate::platform::is_windows_11_or_newer;
+use crate::platform::ocr::{OcrImageSource, recognize_source};
 use crate::platform::process::ProcessOutput;
 use crate::platform::system_ops::{
     activate_window, empty_recycle_bin, local_utc_offset_secs, lock_workstation, play_timer_chime,
@@ -160,6 +161,14 @@ enum IoTask {
         scripts_dir: PathBuf,
         notes_path: PathBuf,
     },
+    OcrImage {
+        source: OcrImageSource,
+        translate: bool,
+        mode: String,
+        provider: String,
+        api_url: String,
+        model: String,
+    },
 }
 
 enum IoResult {
@@ -177,6 +186,10 @@ enum IoResult {
         query: String,
         manual: bool,
         result: ZephResult<OnlineTranslation>,
+    },
+    OcrFinished {
+        translate: bool,
+        result: ZephResult<(String, Option<OnlineTranslation>)>,
     },
     RatesUpdated(RateTable),
 }
@@ -581,7 +594,9 @@ impl AppContext {
 
                 let now_ts = now_unix_secs();
                 let rem_base_px = self.config_store.get().rem_base_px;
-                let recent_context = if mode == SearchMode::Global && query.trim().is_empty() {
+                let recent_context = if matches!(mode, SearchMode::Global | SearchMode::Translate)
+                    && query.trim().is_empty()
+                {
                     self.recent_clipboard
                         .detect(now_ts, rem_base_px, &self.rates)
                 } else {
@@ -622,6 +637,7 @@ impl AppContext {
                         mode: ScriptMode::Inline,
                         ..
                     } | ItemAction::TriggerOnlineTranslate { .. }
+                        | ItemAction::OcrClipboardImage { .. }
                         | ItemAction::OpenSettings
                 );
                 if !keep_open {
@@ -1161,6 +1177,9 @@ impl AppContext {
                 Ok(()) => self.show_toast(&format!("已结束进程 {name} (PID {pid})")),
                 Err(err) => self.show_toast(&format!("{err}")),
             },
+            ItemAction::OcrClipboardImage { translate } => {
+                self.dispatch_clipboard_ocr(translate);
+            }
             ItemAction::SwitchMode { .. } | ItemAction::PrefillInput(_) => {}
         }
     }
@@ -1353,13 +1372,46 @@ impl AppContext {
         }
     }
 
+    fn dispatch_clipboard_ocr(&mut self, translate: bool) {
+        let Some(source) = read_clipboard_image_source() else {
+            self.show_toast("剪贴板中未检测到截图或图片文件");
+            return;
+        };
+        let cfg = self.config_store.get().clone();
+        if self
+            .io_tx
+            .try_send(IoTask::OcrImage {
+                source,
+                translate,
+                mode: cfg.translate_mode,
+                provider: cfg.translate_provider,
+                api_url: cfg.translate_api_url,
+                model: cfg.translate_model,
+            })
+            .is_ok()
+        {
+            self.show_toast(if translate {
+                "正在离线识别截图并翻译..."
+            } else {
+                "正在离线识别截图文字..."
+            });
+        } else {
+            self.show_toast("后台任务队列繁忙，请稍后重试");
+        }
+    }
+
     fn on_clipboard_update(&mut self) {
         let excluded = self.config_store.get().clipboard_excluded_apps.clone();
         let Some(payload) = capture_clipboard_payload(&excluded) else {
             return;
         };
-        if let ClipboardPayload::Text(ref t) = payload {
-            self.recent_clipboard.record_text(t, now_unix_secs());
+        let now = now_unix_secs();
+        match &payload {
+            ClipboardPayload::Text(t) => self.recent_clipboard.record_text(t, now),
+            ClipboardPayload::Image(_) => self.recent_clipboard.record_image(now),
+            ClipboardPayload::Files(files) => {
+                self.recent_clipboard.record_files(files.clone(), now)
+            }
         }
         let cfg = self.config_store.get();
         let _ = self.io_tx.try_send(IoTask::PersistClipboard {
@@ -1481,6 +1533,47 @@ impl AppContext {
                         if manual {
                             self.show_toast(&err.to_string());
                         }
+                    }
+                },
+                IoResult::OcrFinished { translate, result } => match result {
+                    Ok((ocr_text, maybe_translated)) => {
+                        if let Some(tr) = maybe_translated {
+                            let _ = set_clipboard_text(&tr.text);
+                            let preview_body = format!(
+                                "【译文 · {}】\n{}\n\n【识别原文】\n{}",
+                                tr.engine_label, tr.text, ocr_text
+                            );
+                            if self.state.is_visible() {
+                                self.state.show_inline_preview_with_copy(
+                                    format!("截图翻译（{}）· 已自动复制译文", tr.engine_label),
+                                    preview_body,
+                                    Some(tr.text),
+                                );
+                                self.start_anim_timer();
+                                self.render_now();
+                            } else {
+                                self.show_toast("截图翻译完成，译文已复制到剪贴板");
+                            }
+                        } else {
+                            let _ = set_clipboard_text(&ocr_text);
+                            if self.state.is_visible() {
+                                self.state.show_inline_preview(
+                                    if translate {
+                                        "截图取字（离线 OCR · 翻译失败已保留原文）".to_string()
+                                    } else {
+                                        "截图取字（离线 OCR · 已自动复制）".to_string()
+                                    },
+                                    ocr_text,
+                                );
+                                self.start_anim_timer();
+                                self.render_now();
+                            } else {
+                                self.show_toast("已识别并复制截图文字");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(&format!("{err}"));
                     }
                 },
                 IoResult::RatesUpdated(table) => {
@@ -1709,6 +1802,13 @@ impl AppContext {
             return;
         }
         if ctrl && vk == VK_V.0 {
+            let prefer_image = self.state.search_mode == SearchMode::Translate
+                || self.state.input.text().trim().eq_ignore_ascii_case("/ocr");
+            if prefer_image && read_clipboard_image_source().is_some() {
+                let translate = !self.state.input.text().trim().eq_ignore_ascii_case("/ocr");
+                self.dispatch_clipboard_ocr(translate);
+                return;
+            }
             if let Some(text) = get_clipboard_text()
                 && !text.is_empty()
             {
@@ -1716,6 +1816,11 @@ impl AppContext {
                 self.state.input.insert_str(&single_line);
                 let effect = self.state.on_query_changed();
                 self.apply_effect(effect);
+                return;
+            }
+            // 剪贴板无文本时自动探测截图位图/图片文件，直接识图翻译
+            if read_clipboard_image_source().is_some() {
+                self.dispatch_clipboard_ocr(true);
             }
             return;
         }
@@ -2211,6 +2316,30 @@ pub fn run() -> ZephResult<()> {
                             scripts: Arc::from(scan_scripts(&scripts_dir)),
                             recent_notes: Arc::from(read_recent_notes(&notes_path, 5)),
                         },
+                        IoTask::OcrImage {
+                            source,
+                            translate,
+                            mode,
+                            provider,
+                            api_url,
+                            model,
+                        } => {
+                            let res = recognize_source(&source).map(|ocr_text| {
+                                if translate {
+                                    let tr = translate_online(
+                                        &ocr_text, &mode, &provider, &api_url, &model,
+                                    )
+                                    .ok();
+                                    (ocr_text, tr)
+                                } else {
+                                    (ocr_text, None)
+                                }
+                            });
+                            IoResult::OcrFinished {
+                                translate,
+                                result: res,
+                            }
+                        }
                     };
                     let _ = tx.send(out);
                     let target = HWND(io_hwnd_raw as *mut core::ffi::c_void);
