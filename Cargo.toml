@@ -2,6 +2,10 @@
 name = "zeph-bar"
 version = "0.2.0"
 edition = "2024"
+authors = ["李剑桥 (lijianqiao)"]
+description = "Ultra-lightweight pure-native Liquid Glass & Dynamic Island launcher for Windows"
+license = "MIT"
+repository = "https://github.com/lijianqiao/ZephBar"
 
 [[bin]]
 name = "ZephBar"

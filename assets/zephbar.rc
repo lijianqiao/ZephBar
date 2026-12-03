@@ -30,11 +30,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "ZephBar"
+            VALUE "CompanyName",      "李剑桥 (lijianqiao)"
             VALUE "FileDescription",  "ZephBar (闪念) — Native Liquid Glass Launcher for Windows"
             VALUE "FileVersion",      ZEPH_VER_STR
             VALUE "InternalName",     "ZephBar.exe"
-            VALUE "LegalCopyright",   "Copyright (c) ZephBar Contributors (MIT License)"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 李剑桥 (lijianqiao) (MIT License)"
             VALUE "OriginalFilename", "ZephBar.exe"
             VALUE "ProductName",      "ZephBar"
             VALUE "ProductVersion",   ZEPH_VER_STR
