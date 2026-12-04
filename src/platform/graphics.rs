@@ -48,7 +48,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
@@ -79,9 +79,17 @@ use crate::ui::layout::{
     compute_frame_layout_ex, compute_highlight_ranges_utf16, compute_preview_body_rect,
     compute_settings_header_layout, compute_settings_row_rects,
 };
-use crate::ui::settings::SETTINGS_TABS;
+use crate::ui::settings::{SETTINGS_TABS, SettingsControl};
 use crate::ui::state::{IslandMode, IslandState};
 use crate::ui::theme::{ColorRgba, GlassTheme};
+
+/// 顶部微胶囊提示的语义色调（驱动左侧 3.5px 微光状态点颜色）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Info,
+    Warning,
+}
 
 /// DirectWrite 计算出的当前输入光标位置（窗口客户区物理像素，供 IMM32 候选框同步）
 #[derive(Debug, Clone, Copy)]
@@ -206,9 +214,7 @@ struct CachedBrushes {
     pill_active_border: ID2D1SolidColorBrush,
     pill_idle_bg: ID2D1SolidColorBrush,
     badge_default_bg: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
     switch_off_bg: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
     switch_knob: ID2D1SolidColorBrush,
     confirm_bg: ID2D1SolidColorBrush,
     confirm_fg: ID2D1SolidColorBrush,
@@ -300,8 +306,6 @@ pub struct LiquidGlassRenderer {
     fmt_tag: IDWriteTextFormat,
     fmt_action: IDWriteTextFormat,
     fmt_keycap: IDWriteTextFormat,
-    #[allow(dead_code)]
-    fmt_section: IDWriteTextFormat,
     fmt_multiline: IDWriteTextFormat,
 
     /// 本次是否成功启用了 Win11 原生毛玻璃（用于诊断日志与降级底色选择）
@@ -436,12 +440,6 @@ impl LiquidGlassRenderer {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let fmt_section = create_text_format(
-            &dwrite_factory,
-            11.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )?;
         let fmt_multiline = create_multiline_format(&dwrite_factory, 13.5)?;
         let brushes = CachedBrushes::create(&d2d_device, &theme)?;
 
@@ -472,7 +470,6 @@ impl LiquidGlassRenderer {
             fmt_tag,
             fmt_action,
             fmt_keycap,
-            fmt_section,
             fmt_multiline,
             backdrop_active,
         })
@@ -1497,8 +1494,27 @@ impl LiquidGlassRenderer {
             let (start_idx, visible_rows) = state.settings.visible_window();
             let rects = compute_settings_row_rects(cap, visible_rows.len());
             for (i, (row_rect, row)) in rects.iter().zip(visible_rows.iter()).enumerate() {
+                // 新分组首行上方绘制 1px 极细分组线，用留白与分组替代文字说明
+                if i > 0 && row.group_start {
+                    dc.DrawLine(
+                        Vector2 {
+                            x: row_rect.left + 12.0,
+                            y: row_rect.top,
+                        },
+                        Vector2 {
+                            x: row_rect.right - 12.0,
+                            y: row_rect.top,
+                        },
+                        &self.brushes.divider,
+                        0.8,
+                        None,
+                    );
+                }
+
                 let abs_idx = start_idx + i;
-                if abs_idx == state.settings.selected {
+                let is_selected = abs_idx == state.settings.selected;
+                let is_hovered = state.hovered_vis_row == Some(i);
+                if is_selected {
                     let sh_rect = RectF::new(
                         row_rect.left,
                         row_rect.top + 2.0,
@@ -1506,51 +1522,143 @@ impl LiquidGlassRenderer {
                         row_rect.bottom + 2.0,
                     );
                     dc.FillRoundedRectangle(
-                        &to_rounded_rect(sh_rect, 12.0),
+                        &to_rounded_rect(sh_rect, 11.0),
                         &self.brushes.selection_shadow,
                     );
-                    let rr = to_rounded_rect(*row_rect, 12.0);
+                    let rr = to_rounded_rect(*row_rect, 11.0);
                     dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
                     dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 1.0, None);
-                }
-                let title_w = (row_rect.width() - 172.0).max(80.0);
-                draw_single_line(
-                    &self.dwrite_factory,
-                    dc,
-                    &row.title,
-                    &self.fmt_title,
-                    &self.brushes.text_primary,
-                    RectF::from_xywh(row_rect.left + 12.0, row_rect.top + 6.0, title_w, 20.0),
-                )?;
-                draw_single_line(
-                    &self.dwrite_factory,
-                    dc,
-                    &row.subtitle,
-                    &self.fmt_subtitle,
-                    &self.brushes.text_secondary,
-                    RectF::from_xywh(row_rect.left + 12.0, row_rect.top + 26.0, title_w, 18.0),
-                )?;
-                let val_rect =
-                    RectF::from_xywh(row_rect.right - 152.0, row_rect.top + 13.0, 140.0, 22.0);
-                if row.highlight_value {
+                } else if is_hovered {
                     dc.FillRoundedRectangle(
-                        &to_rounded_rect(val_rect, 8.0),
-                        &self.brushes.confirm_bg,
+                        &to_rounded_rect(*row_rect, 10.0),
+                        &self.brushes.hover_fill,
                     );
                 }
-                let val_brush = if row.highlight_value {
-                    &self.brushes.confirm_fg
+
+                let has_sub = !row.subtitle.is_empty();
+                let title_w = (row_rect.width() - 156.0).max(80.0);
+                if has_sub {
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        &row.title,
+                        &self.fmt_title,
+                        &self.brushes.text_primary,
+                        RectF::from_xywh(row_rect.left + 14.0, row_rect.top + 5.0, title_w, 19.0),
+                    )?;
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        &row.subtitle,
+                        &self.fmt_subtitle,
+                        &self.brushes.text_secondary,
+                        RectF::from_xywh(row_rect.left + 14.0, row_rect.top + 24.0, title_w, 17.0),
+                    )?;
                 } else {
-                    &self.brushes.caret
-                };
-                draw_single_line(
-                    &self.dwrite_factory,
-                    dc,
-                    &row.value_label,
-                    &self.fmt_tag,
-                    val_brush,
-                    val_rect,
-                )?;
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        &row.title,
+                        &self.fmt_title,
+                        &self.brushes.text_primary,
+                        RectF::from_xywh(
+                            row_rect.left + 14.0,
+                            row_rect.top + (row_rect.height() - 20.0) * 0.5,
+                            title_w,
+                            20.0,
+                        ),
+                    )?;
+                }
+
+                // 右侧自解释控件：矢量胶囊开关 / 紧凑动作药丸 / 状态或热键徽章
+                match &row.control {
+                    SettingsControl::Toggle(on) => {
+                        let sw_w = 34.0;
+                        let sw_h = 18.0;
+                        let sw_rect = RectF::from_xywh(
+                            row_rect.right - 14.0 - sw_w,
+                            row_rect.top + (row_rect.height() - sw_h) * 0.5,
+                            sw_w,
+                            sw_h,
+                        );
+                        draw_toggle_switch(
+                            dc,
+                            sw_rect,
+                            *on,
+                            &self.brushes.caret,
+                            &self.brushes.switch_off_bg,
+                            &self.brushes.switch_knob,
+                            &self.brushes.selection_shadow,
+                        );
+                    }
+                    SettingsControl::ActionPill { label, accent } => {
+                        let pill_w =
+                            (label.chars().count() as f32 * 11.5 + 22.0).clamp(52.0, 128.0);
+                        let pill_h = 24.0;
+                        let pill_rect = RectF::from_xywh(
+                            row_rect.right - 14.0 - pill_w,
+                            row_rect.top + (row_rect.height() - pill_h) * 0.5,
+                            pill_w,
+                            pill_h,
+                        );
+                        let rr = to_rounded_rect(pill_rect, 8.0);
+                        if *accent {
+                            dc.FillRoundedRectangle(&rr, &self.brushes.pill_active_bg);
+                            dc.DrawRoundedRectangle(
+                                &rr,
+                                &self.brushes.pill_active_border,
+                                0.9,
+                                None,
+                            );
+                        } else {
+                            dc.FillRoundedRectangle(&rr, &self.brushes.rail_bg);
+                            dc.DrawRoundedRectangle(&rr, &self.brushes.rail_border, 0.8, None);
+                        }
+                        let fg = if *accent {
+                            &self.brushes.caret
+                        } else {
+                            &self.brushes.text_primary
+                        };
+                        draw_single_line(
+                            &self.dwrite_factory,
+                            dc,
+                            label,
+                            &self.fmt_keycap,
+                            fg,
+                            pill_rect,
+                        )?;
+                    }
+                    SettingsControl::ValueBadge { label, highlight } => {
+                        let badge_w =
+                            (label.chars().count() as f32 * 9.5 + 22.0).clamp(58.0, 134.0);
+                        let badge_h = 22.0;
+                        let badge_rect = RectF::from_xywh(
+                            row_rect.right - 14.0 - badge_w,
+                            row_rect.top + (row_rect.height() - badge_h) * 0.5,
+                            badge_w,
+                            badge_h,
+                        );
+                        let rr = to_rounded_rect(badge_rect, 7.0);
+                        if *highlight {
+                            dc.FillRoundedRectangle(&rr, &self.brushes.confirm_bg);
+                        } else {
+                            dc.FillRoundedRectangle(&rr, &self.brushes.rail_bg);
+                        }
+                        let fg = if *highlight {
+                            &self.brushes.confirm_fg
+                        } else {
+                            &self.brushes.text_secondary
+                        };
+                        draw_single_line(
+                            &self.dwrite_factory,
+                            dc,
+                            label,
+                            &self.fmt_keycap,
+                            fg,
+                            badge_rect,
+                        )?;
+                    }
+                }
             }
 
             if state.settings.rows.len() > visible_rows.len()
@@ -1568,28 +1676,71 @@ impl LiquidGlassRenderer {
                 );
             }
 
-            let footer = RectF::new(
-                cap.left + 20.0,
-                cap.bottom - 26.0,
-                cap.right - 20.0,
-                cap.bottom - 6.0,
-            );
-            let footer_text = if state.settings.recording_hotkey.is_some() {
-                "正在录制热键 · 请按下新组合键 · Esc 取消"
-            } else {
-                "←→ / Tab 切分栏 · ↑↓ 选择 · Enter 切换或录制 · Esc 返回"
-            };
-            draw_single_line(
-                &self.dwrite_factory,
-                dc,
-                footer_text,
-                &self.fmt_subtitle,
-                &self.brushes.text_secondary,
-                footer,
-            )?;
+            // 移除设置页常驻底部快捷键说明条；仅长按 Ctrl/Alt 满 300ms 时在右下角淡入极简键帽
+            let keycap_alpha = state.springs.keycap_opacity.value.clamp(0.0, 1.0);
+            if state.modifier_keycaps_active && keycap_alpha > 0.02 {
+                draw_keycap_group(
+                    &self.dwrite_factory,
+                    dc,
+                    &self.fmt_keycap,
+                    &self.theme,
+                    cap.right - 16.0,
+                    cap.bottom - 26.0,
+                    &["←→ 切分栏", "↵ 切换", "Esc 返回"],
+                    keycap_alpha,
+                )?;
+            }
         }
 
         Ok(())
+    }
+}
+
+/// 绘制 34×18 DIP 原生矢量胶囊开关（开启为强调蓝，关闭为柔和磨砂灰，内嵌纯白悬浮圆钮）
+unsafe fn draw_toggle_switch(
+    dc: &ID2D1DeviceContext,
+    rect: RectF,
+    on: bool,
+    on_brush: &ID2D1SolidColorBrush,
+    off_brush: &ID2D1SolidColorBrush,
+    knob_brush: &ID2D1SolidColorBrush,
+    shadow_brush: &ID2D1SolidColorBrush,
+) {
+    let radius = rect.height() * 0.5;
+    let knob_d = (rect.height() - 4.0).max(8.0);
+    let knob_r = knob_d * 0.5;
+    let knob_cx = if on {
+        rect.right - 2.0 - knob_r
+    } else {
+        rect.left + 2.0 + knob_r
+    };
+    let knob_cy = (rect.top + rect.bottom) * 0.5;
+    // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且画刷归属同一设备。
+    unsafe {
+        let track_brush = if on { on_brush } else { off_brush };
+        dc.FillRoundedRectangle(&to_rounded_rect(rect, radius), track_brush);
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: knob_cx,
+                    y: knob_cy + 1.0,
+                },
+                radiusX: knob_r,
+                radiusY: knob_r,
+            },
+            shadow_brush,
+        );
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: knob_cx,
+                    y: knob_cy,
+                },
+                radiusX: knob_r,
+                radiusY: knob_r,
+            },
+            knob_brush,
+        );
     }
 }
 
@@ -1628,12 +1779,14 @@ unsafe fn draw_scrollbar_thumb(
 /// 实现 100% 跨进程鼠标穿透与零抢占焦点。
 pub fn render_toast_layered_window(
     hwnd: HWND,
+    tone: ToastTone,
     text: &str,
     dpi: u32,
     alpha_byte: u8,
 ) -> ZephResult<()> {
     render_layered_pill_window(
         hwnd,
+        tone,
         text,
         dpi,
         alpha_byte,
@@ -1641,41 +1794,51 @@ pub fn render_toast_layered_window(
         TOAST_HEIGHT,
         12.0,
         8.0,
-        13.0,
+        12.5,
+        true,
     )
 }
 
-/// 渲染可选顶部常驻极窄灵动岛（`PillIdle`，单击展开主栏）
+/// 渲染可选顶部常驻极窄灵动岛（`PillIdle`，极简微光点 + `"闪念"`，单击展开主栏）
 pub fn render_pill_idle_layered_window(hwnd: HWND, dpi: u32) -> ZephResult<()> {
     render_layered_pill_window(
         hwnd,
-        "闪念 · Alt+Space",
+        ToastTone::Info,
+        "闪念",
         dpi,
-        245,
+        242,
         PILL_IDLE_WIDTH,
         PILL_IDLE_HEIGHT,
         8.0,
         6.0,
         11.5,
+        false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_layered_pill_window(
     hwnd: HWND,
+    tone: ToastTone,
     text: &str,
     dpi: u32,
     alpha_byte: u8,
-    pill_w: f32,
+    canvas_w: f32,
     pill_h: f32,
     pad_x: f32,
     pad_top: f32,
     font_size: f32,
+    auto_fit_width: bool,
 ) -> ZephResult<()> {
     let scale = dpi as f32 / 96.0;
-    let phys_w = ((pill_w + pad_x * 2.0) * scale).ceil() as i32;
+    let phys_w = ((canvas_w + pad_x * 2.0) * scale).ceil() as i32;
     let phys_h = ((pill_h + pad_top * 2.0) * scale).ceil() as i32;
     let theme = GlassTheme::win11_liquid_glass();
+    let dot_color = match tone {
+        ToastTone::Success => theme.toast_dot_ok,
+        ToastTone::Info => theme.toast_dot_info,
+        ToastTone::Warning => theme.toast_dot_warn,
+    };
 
     // SAFETY: 在 UI 线程中创建临时内存 DC 与 32-bit DIB 位图，绘制完毕后立即释放所有 GDI 句柄。
     unsafe {
@@ -1736,7 +1899,25 @@ fn render_layered_pill_window(
                 a: 0.0,
             }));
 
-            let pill = RectF::from_xywh(pad_x, pad_top, pill_w, pill_h);
+            // 预测量文本真实像素宽度，将 Toast 胶囊自适应收紧并水平居中于固定画布（零窗口 resize 闪烁）
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let fmt = create_text_format(
+                &dwrite,
+                font_size,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let actual_pill_w = if auto_fit_width {
+                let layout = dwrite.CreateTextLayout(&wide, &fmt, canvas_w - 40.0, pill_h)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let _ = layout.GetMetrics(&raw mut metrics);
+                (metrics.width + 44.0).clamp(112.0, canvas_w)
+            } else {
+                canvas_w
+            };
+            let pill_left = pad_x + (canvas_w - actual_pill_w) * 0.5;
+            let pill = RectF::from_xywh(pill_left, pad_top, actual_pill_w, pill_h);
             let r = pill_h * 0.5;
 
             // 柔和外投影
@@ -1745,13 +1926,13 @@ fn render_layered_pill_window(
                     r: 0.06,
                     g: 0.11,
                     b: 0.22,
-                    a: 0.08,
+                    a: 0.075,
                 },
                 None,
             )?;
             rt.FillRoundedRectangle(
                 &to_rounded_rect(
-                    RectF::from_xywh(pill.left, pill.top + 3.0, pill.width(), pill.height()),
+                    RectF::from_xywh(pill.left, pill.top + 2.5, pill.width(), pill.height()),
                     r,
                 ),
                 &shadow_brush,
@@ -1763,12 +1944,17 @@ fn render_layered_pill_window(
             rt.FillRoundedRectangle(&to_rounded_rect(pill, r), &fill_brush);
             rt.DrawRoundedRectangle(&to_rounded_rect(pill, r), &border_brush, 1.0, None);
 
-            // 左侧状态微光绿点
-            let dot_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_dot_ok), None)?;
+            // 左侧 3.5px 语义微光状态点
+            let dot_brush = rt.CreateSolidColorBrush(&to_d2d_color(dot_color), None)?;
+            let dot_x = if auto_fit_width {
+                pill.left + 16.0
+            } else {
+                pill.left + 32.0
+            };
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 {
-                        x: pill.left + 16.0,
+                        x: dot_x,
                         y: pill.top + pill.height() * 0.5,
                     },
                     radiusX: 3.5,
@@ -1778,17 +1964,9 @@ fn render_layered_pill_window(
             );
 
             // 文本提示
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let fmt = create_text_format(
-                &dwrite,
-                font_size,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
             let text_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.text_primary), None)?;
-            let wide: Vec<u16> = text.encode_utf16().collect();
             let text_rect = D2D_RECT_F {
-                left: pill.left + 28.0,
+                left: dot_x + 11.0,
                 top: pill.top,
                 right: pill.right - 12.0,
                 bottom: pill.bottom,

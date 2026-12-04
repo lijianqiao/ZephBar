@@ -94,9 +94,7 @@ pub struct GlassTheme {
     pub toast_fill: ColorRgba,
     pub toast_border: ColorRgba,
     pub toast_dot_ok: ColorRgba,
-    #[allow(dead_code)]
     pub toast_dot_info: ColorRgba,
-    #[allow(dead_code)]
     pub toast_dot_warn: ColorRgba,
 }
 

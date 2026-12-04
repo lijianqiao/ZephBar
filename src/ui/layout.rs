@@ -31,8 +31,8 @@ pub const LIST_ROW_COMPACT_HEIGHT: f32 = 40.0;
 pub const LIST_ROW_SELECTED_HEIGHT: f32 = 56.0;
 /// 候选列表当前选中行无副标题时的微展开高度
 pub const LIST_ROW_SELECTED_NO_SUB_HEIGHT: f32 = 44.0;
-/// 设置页单行高度
-pub const LIST_ROW_HEIGHT: f32 = 50.0;
+/// 设置页单行高度（去冗长小字后紧凑排布，单屏可舒适展示 7 行）
+pub const LIST_ROW_HEIGHT: f32 = 46.0;
 /// 列表上下内边距
 pub const LIST_PADDING_Y: f32 = 8.0;
 /// 二级动作栏高度
@@ -41,14 +41,14 @@ pub const SUBMENU_HEIGHT: f32 = 40.0;
 pub const CORNER_RADIUS_BAR: f32 = 22.0;
 /// 展开列表时的液态玻璃圆角半径
 pub const CORNER_RADIUS_EXPANDED: f32 = 20.0;
-/// 独立状态微胶囊（ToastPill）逻辑尺寸
+/// 独立状态微胶囊（ToastPill）画布最大逻辑宽度与胶囊高度（实际胶囊宽度按文案自动收缩于 124..=216 DIP）
 pub const TOAST_WIDTH: f32 = 240.0;
-pub const TOAST_HEIGHT: f32 = 38.0;
+pub const TOAST_HEIGHT: f32 = 34.0;
 /// 可选顶部常驻极窄灵动岛（PillIdle）逻辑尺寸
-pub const PILL_IDLE_WIDTH: f32 = 148.0;
-pub const PILL_IDLE_HEIGHT: f32 = 28.0;
+pub const PILL_IDLE_WIDTH: f32 = 116.0;
+pub const PILL_IDLE_HEIGHT: f32 = 24.0;
 /// 原生设置中心面板目标高度
-pub const SETTINGS_CAPSULE_HEIGHT: f32 = 408.0;
+pub const SETTINGS_CAPSULE_HEIGHT: f32 = 396.0;
 /// Phase 1 最多同时展示的候选行数
 pub const MAX_VISIBLE_ROWS: usize = 5;
 /// 内嵌多行文本预览面板高度（脚本输出 / 长句翻译）
@@ -305,15 +305,15 @@ pub fn compute_settings_header_layout(capsule: RectF) -> SettingsHeaderLayout {
     }
 }
 
-/// 计算设置中心当前页各列表行矩形区域
+/// 计算设置中心当前页各列表行矩形区域（移除常驻底部提示条后释放底部空间）
 pub fn compute_settings_row_rects(capsule: RectF, visible_count: usize) -> Vec<RectF> {
     if capsule.height() < 120.0 {
         return Vec::new();
     }
     let mut rects = Vec::with_capacity(visible_count);
-    let mut cursor_y = capsule.top + 56.0;
+    let mut cursor_y = capsule.top + 54.0;
     for _ in 0..visible_count {
-        if cursor_y + LIST_ROW_HEIGHT > capsule.bottom - 28.0 {
+        if cursor_y + LIST_ROW_HEIGHT > capsule.bottom - 12.0 {
             break;
         }
         rects.push(RectF::new(

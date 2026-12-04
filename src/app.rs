@@ -70,7 +70,7 @@ use crate::platform::fullscreen::{
     FullscreenHook, WM_APP_FULLSCREEN_CHECK, is_foreground_fullscreen,
 };
 use crate::platform::graphics::{
-    CaretPixelPos, LiquidGlassRenderer, render_pill_idle_layered_window,
+    CaretPixelPos, LiquidGlassRenderer, ToastTone, render_pill_idle_layered_window,
     render_toast_layered_window,
 };
 use crate::platform::hotkey::{
@@ -554,9 +554,10 @@ impl AppContext {
     }
 
     fn show_toast_for(&mut self, message: &str, duration_ms: u32) {
+        let tone = infer_toast_tone(message);
         if let Some(toast) = &mut self.toast {
             let dpi = toast.reposition_and_show();
-            let _ = render_toast_layered_window(toast.hwnd, message, dpi, 255);
+            let _ = render_toast_layered_window(toast.hwnd, tone, message, dpi, 255);
             self.set_timer(TIMER_TOAST_HIDE, duration_ms);
         }
     }
@@ -748,9 +749,9 @@ impl AppContext {
                 let _ = self.config_store.update(cfg);
                 self.sync_pill_idle_visibility();
                 toast_msg = Some(if next {
-                    "已开启常驻顶栏灵动岛".into()
+                    "顶栏灵动岛已开".into()
                 } else {
-                    "已关闭常驻顶栏灵动岛".into()
+                    "顶栏灵动岛已关".into()
                 });
             }
             SettingsAction::ToggleAutoStart => {
@@ -761,12 +762,12 @@ impl AppContext {
                         cfg.auto_start = next;
                         let _ = self.config_store.update(cfg);
                         toast_msg = Some(if next {
-                            "已开启开机自动启动".into()
+                            "开机自启已开".into()
                         } else {
-                            "已关闭开机自动启动".into()
+                            "开机自启已关".into()
                         });
                     }
-                    Err(err) => toast_msg = Some(format!("设置自启失败: {err}")),
+                    Err(err) => toast_msg = Some(format!("自启失败: {err}")),
                 }
             }
             SettingsAction::ToggleAutoUpdate => {
@@ -775,9 +776,9 @@ impl AppContext {
                 let next = cfg.auto_update;
                 let _ = self.config_store.update(cfg);
                 toast_msg = Some(if next {
-                    "已开启自动更新（后台静默校验）".into()
+                    "自动更新已开".into()
                 } else {
-                    "已关闭自动更新".into()
+                    "自动更新已关".into()
                 });
             }
             SettingsAction::CheckForUpdates => {
@@ -837,9 +838,9 @@ impl AppContext {
                 let next = cfg.auto_paste;
                 let _ = self.config_store.update(cfg);
                 toast_msg = Some(if next {
-                    "剪贴板自动粘贴已开启".into()
+                    "自动粘贴已开".into()
                 } else {
-                    "剪贴板自动粘贴已关闭".into()
+                    "自动粘贴已关".into()
                 });
             }
             SettingsAction::ToggleQuickNoteFormat => {
@@ -853,9 +854,9 @@ impl AppContext {
                 let _ = self.config_store.update(cfg);
                 self.refresh_recent_notes();
                 toast_msg = Some(if next_md {
-                    "默认速记格式已切换为 Markdown (Inbox.md)".into()
+                    "速记：Inbox.md".into()
                 } else {
-                    "默认速记格式已切换为纯文本 (Inbox.txt)".into()
+                    "速记：Inbox.txt".into()
                 });
             }
             SettingsAction::CycleDefaultSearchEngine => {
@@ -3137,6 +3138,30 @@ fn is_key_down(vk: i32) -> bool {
 
 const fn should_hide_os_window(state_visible: bool, window_shown: bool) -> bool {
     state_visible || window_shown
+}
+
+/// 根据提示语义自动匹配微胶囊左侧微光点色调（警示琥珀 / 进行中蓝 / 完成绿）
+fn infer_toast_tone(message: &str) -> ToastTone {
+    if message.contains("失败")
+        || message.contains("错误")
+        || message.contains("受限")
+        || message.contains("冲突")
+        || message.contains("不可")
+        || message.contains("未找到")
+        || message.contains("超时")
+        || message.contains("拦截")
+    {
+        ToastTone::Warning
+    } else if message.contains("正在")
+        || message.contains("...")
+        || message.contains("请")
+        || message.contains("发现新版本")
+        || message.contains("已就绪")
+    {
+        ToastTone::Info
+    } else {
+        ToastTone::Success
+    }
 }
 
 const fn unpack_lparam_xy(lparam: LPARAM) -> (i32, i32) {
