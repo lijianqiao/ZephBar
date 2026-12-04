@@ -137,11 +137,25 @@ jobs:
             dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-portable.zip
             dist/SHA256SUMS.txt
 
+      - name: Extract Release Notes from Tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+        run: |
+          $notes = (git tag -l --format='%(contents)' $env:TAG_NAME) -join "`n"
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "ZephBar $env:TAG_NAME release."
+          }
+          Set-Content -Path ".\dist\RELEASE_NOTES.md" -Value $notes -Encoding UTF8
+          Get-Content ".\dist\RELEASE_NOTES.md"
+
       - name: Publish GitHub Release (on v* tag push)
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           name: ZephBar ${{ steps.meta.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
             dist/ZephBar-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe

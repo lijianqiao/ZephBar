@@ -5,13 +5,13 @@
 #define ZEPH_VER_MAJOR 0
 #endif
 #ifndef ZEPH_VER_MINOR
-#define ZEPH_VER_MINOR 1
+#define ZEPH_VER_MINOR 2
 #endif
 #ifndef ZEPH_VER_PATCH
-#define ZEPH_VER_PATCH 0
+#define ZEPH_VER_PATCH 1
 #endif
 #ifndef ZEPH_VER_STR
-#define ZEPH_VER_STR "0.1.0"
+#define ZEPH_VER_STR "0.2.1"
 #endif
 
 // 主应用图标（资源 ID = 1：资源管理器、任务管理器、快捷方式及运行期托盘统一加载）
