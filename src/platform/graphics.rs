@@ -195,6 +195,13 @@ struct CachedBrushes {
     divider: ID2D1SolidColorBrush,
     selection_fill: ID2D1SolidColorBrush,
     selection_border: ID2D1SolidColorBrush,
+    selection_shadow: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    hover_fill: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    rail_bg: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    rail_border: ID2D1SolidColorBrush,
     text_selection_bg: ID2D1SolidColorBrush,
     ime_underline: ID2D1SolidColorBrush,
     pill_active_bg: ID2D1SolidColorBrush,
@@ -202,6 +209,14 @@ struct CachedBrushes {
     pill_idle_bg: ID2D1SolidColorBrush,
     pill_idle_border: ID2D1SolidColorBrush,
     badge_default_bg: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    keycap_bg: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    keycap_border: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    switch_off_bg: ID2D1SolidColorBrush,
+    #[allow(dead_code)]
+    switch_knob: ID2D1SolidColorBrush,
     confirm_bg: ID2D1SolidColorBrush,
     confirm_fg: ID2D1SolidColorBrush,
     scrollbar_thumb: ID2D1SolidColorBrush,
@@ -213,32 +228,17 @@ impl CachedBrushes {
         unsafe {
             let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let shadows = [
-                dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.06,
-                        g: 0.11,
-                        b: 0.22,
-                        a: 0.055,
-                    },
-                    None,
+                create_solid_brush(
+                    &dc,
+                    ColorRgba::from_rgb8(15, 28, 56, theme.shadow_alphas[0]),
                 )?,
-                dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.06,
-                        g: 0.11,
-                        b: 0.22,
-                        a: 0.042,
-                    },
-                    None,
+                create_solid_brush(
+                    &dc,
+                    ColorRgba::from_rgb8(15, 28, 56, theme.shadow_alphas[1]),
                 )?,
-                dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.06,
-                        g: 0.11,
-                        b: 0.22,
-                        a: 0.028,
-                    },
-                    None,
+                create_solid_brush(
+                    &dc,
+                    ColorRgba::from_rgb8(15, 28, 56, theme.shadow_alphas[2]),
                 )?,
             ];
             Ok(Self {
@@ -250,19 +250,24 @@ impl CachedBrushes {
                 divider: create_solid_brush(&dc, theme.divider)?,
                 selection_fill: create_solid_brush(&dc, theme.selection_fill)?,
                 selection_border: create_solid_brush(&dc, theme.selection_border)?,
+                selection_shadow: create_solid_brush(&dc, theme.selection_shadow)?,
+                hover_fill: create_solid_brush(&dc, theme.hover_fill)?,
+                rail_bg: create_solid_brush(&dc, theme.rail_bg)?,
+                rail_border: create_solid_brush(&dc, theme.rail_border)?,
                 text_selection_bg: create_solid_brush(&dc, theme.text_selection_bg)?,
                 ime_underline: create_solid_brush(&dc, theme.ime_underline)?,
-                pill_active_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(26, 108, 245, 0.14))?,
+                pill_active_bg: create_solid_brush(&dc, theme.accent_soft_bg)?,
                 pill_active_border: create_solid_brush(
                     &dc,
-                    ColorRgba::from_rgb8(26, 108, 245, 0.30),
+                    ColorRgba::from_rgb8(26, 108, 245, 0.28),
                 )?,
                 pill_idle_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))?,
                 pill_idle_border: create_solid_brush(&dc, ColorRgba::from_rgb8(15, 23, 42, 0.06))?,
-                badge_default_bg: create_solid_brush(
-                    &dc,
-                    ColorRgba::from_rgb8(37, 117, 252, 0.14),
-                )?,
+                badge_default_bg: create_solid_brush(&dc, theme.accent_soft_bg)?,
+                keycap_bg: create_solid_brush(&dc, theme.keycap_bg)?,
+                keycap_border: create_solid_brush(&dc, theme.keycap_border)?,
+                switch_off_bg: create_solid_brush(&dc, theme.switch_off_bg)?,
+                switch_knob: create_solid_brush(&dc, theme.switch_knob)?,
                 confirm_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(220, 68, 55, 0.14))?,
                 confirm_fg: create_solid_brush(&dc, ColorRgba::from_rgb8(180, 35, 24, 0.96))?,
                 scrollbar_thumb: create_solid_brush(&dc, ColorRgba::from_rgb8(20, 28, 42, 0.22))?,
@@ -300,9 +305,15 @@ pub struct LiquidGlassRenderer {
     dwrite_factory: IDWriteFactory,
     fmt_search: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
+    #[allow(dead_code)]
+    fmt_value_primary: IDWriteTextFormat,
     fmt_subtitle: IDWriteTextFormat,
     fmt_tag: IDWriteTextFormat,
     fmt_action: IDWriteTextFormat,
+    #[allow(dead_code)]
+    fmt_keycap: IDWriteTextFormat,
+    #[allow(dead_code)]
+    fmt_section: IDWriteTextFormat,
     fmt_multiline: IDWriteTextFormat,
 
     /// 本次是否成功启用了 Win11 原生毛玻璃（用于诊断日志与降级底色选择）
@@ -397,33 +408,51 @@ impl LiquidGlassRenderer {
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let fmt_search = create_text_format(
             &dwrite_factory,
-            20.0,
+            19.5,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let fmt_title = create_text_format(
             &dwrite_factory,
-            14.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            14.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let fmt_value_primary = create_text_format(
+            &dwrite_factory,
+            14.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let fmt_subtitle = create_text_format(
             &dwrite_factory,
-            12.0,
+            11.5,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let fmt_tag = create_text_format(
             &dwrite_factory,
-            11.5,
+            11.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let fmt_action = create_text_format(
             &dwrite_factory,
-            12.5,
+            12.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let fmt_keycap = create_text_format(
+            &dwrite_factory,
+            11.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let fmt_section = create_text_format(
+            &dwrite_factory,
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let fmt_multiline = create_multiline_format(&dwrite_factory, 13.5)?;
         let brushes = CachedBrushes::create(&d2d_device, &theme)?;
@@ -450,9 +479,12 @@ impl LiquidGlassRenderer {
             dwrite_factory,
             fmt_search,
             fmt_title,
+            fmt_value_primary,
             fmt_subtitle,
             fmt_tag,
             fmt_action,
+            fmt_keycap,
+            fmt_section,
             fmt_multiline,
             backdrop_active,
         })
@@ -626,13 +658,13 @@ impl LiquidGlassRenderer {
             let cap_rr = to_rounded_rect(cap, r);
             dc.FillRoundedRectangle(&cap_rr, &fill_brush);
 
-            // 3. 顶部极浅环境光高光内晕（增强玻璃通透厚度感）
-            let sheen_bottom = (cap.top + 28.0).min(cap.bottom);
+            // 3. 顶部 24 DIP 环境光折射内晕（增强玻璃通透厚度感）
+            let sheen_bottom = (cap.top + 24.0).min(cap.bottom);
             let sheen_brush = create_vertical_gradient(
                 dc,
                 cap.top,
                 sheen_bottom,
-                ColorRgba::from_rgb8(255, 255, 255, 0.40),
+                self.theme.sheen_top,
                 ColorRgba::from_rgb8(255, 255, 255, 0.0),
             )?;
             let sheen_rect =
@@ -642,12 +674,14 @@ impl LiquidGlassRenderer {
                 &sheen_brush,
             );
 
-            // 4. 1px 玻璃高光描边（顶部近纯白、底部柔和冷灰蓝）
-            let border_brush = create_vertical_gradient(
+            // 4. 1px 三段式玻璃高光内描边（上方纯白折射高光 → 中段柔光过渡 → 底部冷灰蓝收边）
+            let border_brush = create_vertical_gradient_3(
                 dc,
                 cap.top,
                 cap.bottom,
                 self.theme.border_top,
+                0.45,
+                self.theme.border_mid,
                 self.theme.border_bottom,
             )?;
             let border_rect = RectF::new(
@@ -1008,9 +1042,14 @@ impl LiquidGlassRenderer {
 
                 let abs_idx = start_idx + vis_idx;
                 if abs_idx == state.selected_index {
+                    let sh_rect = RectF::new(row.left, row.top + 2.0, row.right, row.bottom + 2.0);
+                    dc.FillRoundedRectangle(
+                        &to_rounded_rect(sh_rect, 12.0),
+                        &self.brushes.selection_shadow,
+                    );
                     let rr = to_rounded_rect(*row, 12.0);
                     dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
-                    dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 0.8, None);
+                    dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 1.0, None);
                 }
 
                 // 左侧图标槽：颜色剪贴板条目渲染真实色块，常规条目复用浅蓝默认槽画刷
@@ -1346,9 +1385,19 @@ impl LiquidGlassRenderer {
             for (i, (row_rect, row)) in rects.iter().zip(visible_rows.iter()).enumerate() {
                 let abs_idx = start_idx + i;
                 if abs_idx == state.settings.selected {
+                    let sh_rect = RectF::new(
+                        row_rect.left,
+                        row_rect.top + 2.0,
+                        row_rect.right,
+                        row_rect.bottom + 2.0,
+                    );
+                    dc.FillRoundedRectangle(
+                        &to_rounded_rect(sh_rect, 12.0),
+                        &self.brushes.selection_shadow,
+                    );
                     let rr = to_rounded_rect(*row_rect, 12.0);
                     dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
-                    dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 0.8, None);
+                    dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 1.0, None);
                 }
                 let title_w = (row_rect.width() - 172.0).max(80.0);
                 draw_single_line(
@@ -1601,10 +1650,7 @@ fn render_layered_pill_window(
             rt.DrawRoundedRectangle(&to_rounded_rect(pill, r), &border_brush, 1.0, None);
 
             // 左侧状态微光绿点
-            let dot_brush = rt.CreateSolidColorBrush(
-                &to_d2d_color(ColorRgba::from_rgb8(24, 184, 108, 0.95)),
-                None,
-            )?;
+            let dot_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_dot_ok), None)?;
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2 {
@@ -1878,6 +1924,46 @@ unsafe fn create_vertical_gradient(
         endPoint: Vector2 { x: 0.0, y: bottom },
     };
     // SAFETY: 调用方已保证 dc 为有效 D2D 设备上下文，stops 为栈上固定 2 元素数组。
+    unsafe {
+        let collection = ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        Ok(dc.CreateLinearGradientBrush(&props, None, &collection)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_vertical_gradient_3(
+    dc: &ID2D1DeviceContext,
+    top: f32,
+    bottom: f32,
+    top_color: ColorRgba,
+    mid_pos: f32,
+    mid_color: ColorRgba,
+    bottom_color: ColorRgba,
+) -> ZephResult<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: to_d2d_color(top_color),
+        },
+        D2D1_GRADIENT_STOP {
+            position: mid_pos,
+            color: to_d2d_color(mid_color),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: to_d2d_color(bottom_color),
+        },
+    ];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { x: 0.0, y: top },
+        endPoint: Vector2 { x: 0.0, y: bottom },
+    };
+    // SAFETY: 调用方已保证 dc 为有效 D2D 设备上下文，stops 为栈上固定 3 元素数组。
     unsafe {
         let collection = ID2D1RenderTarget::CreateGradientStopCollection(
             dc,

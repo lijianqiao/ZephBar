@@ -77,23 +77,34 @@ impl SpringValue {
     }
 }
 
-/// 灵动岛四通道组合弹簧（宽、高、圆角、透明度）
+/// 灵动岛八通道组合弹簧（外壳宽/高/圆角/透明度 + 顶栏滑块 X + 选中白卡 Y/H + 键帽透明度）
 #[derive(Debug, Clone, Copy)]
 pub struct IslandSprings {
     pub width: SpringValue,
     pub height: SpringValue,
     pub corner_radius: SpringValue,
     pub opacity: SpringValue,
+    /// 顶部模式磨砂轨道内纯白激活滑块的相对 X 坐标
+    pub mode_slider_x: SpringValue,
+    /// 候选列表纯白浮起选中卡片的纵坐标 Y 与展开高度 H
+    pub sel_y: SpringValue,
+    pub sel_h: SpringValue,
+    /// 渐进式键帽淡入淡出透明度（0.0..=1.0）
+    pub keycap_opacity: SpringValue,
 }
 
 impl IslandSprings {
     /// 创建默认灵动岛果冻回弹参数（略微欠阻尼带来轻盈弹性，但快速收敛不晃眼）
     pub const fn new_collapsed() -> Self {
         Self {
-            width: SpringValue::new(180.0, 420.0, 34.0, 0.3),
-            height: SpringValue::new(34.0, 420.0, 34.0, 0.3),
-            corner_radius: SpringValue::new(17.0, 420.0, 34.0, 0.2),
-            opacity: SpringValue::new(0.0, 360.0, 34.0, 0.005),
+            width: SpringValue::new(180.0, 420.0, 35.0, 0.25),
+            height: SpringValue::new(34.0, 420.0, 35.0, 0.25),
+            corner_radius: SpringValue::new(17.0, 420.0, 35.0, 0.2),
+            opacity: SpringValue::new(0.0, 360.0, 36.0, 0.005),
+            mode_slider_x: SpringValue::new(0.0, 520.0, 42.0, 0.2),
+            sel_y: SpringValue::new(0.0, 560.0, 44.0, 0.2),
+            sel_h: SpringValue::new(56.0, 560.0, 44.0, 0.2),
+            keycap_opacity: SpringValue::new(0.0, 320.0, 34.0, 0.008),
         }
     }
 
@@ -109,15 +120,31 @@ impl IslandSprings {
         self.height.snap(height);
         self.corner_radius.snap(corner_radius);
         self.opacity.snap(opacity);
+        self.keycap_opacity.snap(0.0);
     }
 
-    /// 步进所有通道，只要有任一通道仍在运动即返回 true
+    #[allow(dead_code)]
+    pub fn snap_mode_slider(&mut self, x: f32) {
+        self.mode_slider_x.snap(x);
+    }
+
+    #[allow(dead_code)]
+    pub fn snap_selection(&mut self, y: f32, h: f32) {
+        self.sel_y.snap(y);
+        self.sel_h.snap(h);
+    }
+
+    /// 步进所有通道，只要有任一通道仍在运动即返回 true；全静止后调用方即可销毁动画定时器
     pub fn step(&mut self, dt_secs: f32) -> bool {
         let w = self.width.step(dt_secs);
         let h = self.height.step(dt_secs);
         let r = self.corner_radius.step(dt_secs);
         let a = self.opacity.step(dt_secs);
-        w || h || r || a
+        let m = self.mode_slider_x.step(dt_secs);
+        let sy = self.sel_y.step(dt_secs);
+        let sh = self.sel_h.step(dt_secs);
+        let k = self.keycap_opacity.step(dt_secs);
+        w || h || r || a || m || sy || sh || k
     }
 
     #[cfg(test)]
@@ -126,6 +153,10 @@ impl IslandSprings {
             && self.height.is_settled()
             && self.corner_radius.is_settled()
             && self.opacity.is_settled()
+            && self.mode_slider_x.is_settled()
+            && self.sel_y.is_settled()
+            && self.sel_h.is_settled()
+            && self.keycap_opacity.is_settled()
     }
 }
 
@@ -177,5 +208,30 @@ mod tests {
         assert!(springs.is_settled());
         assert_eq!(springs.width.value, 640.0);
         assert_eq!(springs.opacity.value, 1.0);
+    }
+
+    #[test]
+    fn extended_island_springs_should_settle_all_channels() {
+        let mut springs = IslandSprings::new_collapsed();
+        springs.set_targets(640.0, 296.0, 20.0, 1.0);
+        springs.mode_slider_x.set_target(136.0);
+        springs.sel_y.set_target(148.0);
+        springs.sel_h.set_target(56.0);
+        springs.keycap_opacity.set_target(1.0);
+
+        let mut active = true;
+        for _ in 0..240 {
+            active = springs.step(1.0 / 60.0);
+            if !active {
+                break;
+            }
+        }
+
+        assert!(!active);
+        assert!(springs.is_settled());
+        assert_eq!(springs.mode_slider_x.value, 136.0);
+        assert_eq!(springs.sel_y.value, 148.0);
+        assert_eq!(springs.sel_h.value, 56.0);
+        assert_eq!(springs.keycap_opacity.value, 1.0);
     }
 }
