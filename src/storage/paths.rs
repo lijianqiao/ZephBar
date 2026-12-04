@@ -94,6 +94,7 @@ impl AppPaths {
             self.index_dir(),
             self.clipboard_images_dir(),
             self.icons_cache_dir(),
+            self.updates_cache_dir(),
             self.dict_dir(),
             self.logs_dir(),
         ] {
@@ -138,6 +139,10 @@ impl AppPaths {
 
     pub fn icons_cache_dir(&self) -> PathBuf {
         self.cache_data_dir.join("cache").join("icons")
+    }
+
+    pub fn updates_cache_dir(&self) -> PathBuf {
+        self.cache_data_dir.join("cache").join("updates")
     }
 
     pub fn rates_cache_file(&self) -> PathBuf {

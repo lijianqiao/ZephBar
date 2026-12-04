@@ -5,6 +5,7 @@
 //! 2. 支持 `Up`/`Down`、鼠标滚轮翻页，`Left`/`Right`/`Tab` 或鼠标单击切换顶部分栏，`Enter`/`Click` 触发对应 `SettingsAction`；
 //! 3. 在「快捷键与指令」分栏支持点击进入组合键录制态、管理用户自定义 `/` 指令并速查全部内置 `/` 指令与面板热键。
 
+use crate::core::updater::{CURRENT_VERSION, UpdateUiState};
 use crate::service::ServiceStateKind;
 use crate::storage::config::CustomCommandConfig;
 
@@ -59,6 +60,11 @@ pub enum SettingsAction {
     ToggleDnd,
     ToggleIslandPersistent,
     ToggleAutoStart,
+    ToggleAutoUpdate,
+    CheckForUpdates,
+    DownloadAvailableUpdate,
+    ApplyReadyUpdate,
+    OpenReleasePage(String),
     ToggleAutoPaste,
     ToggleQuickNoteFormat,
     CycleDefaultSearchEngine,
@@ -96,6 +102,8 @@ pub struct SettingsSnapshot {
     pub dnd_enabled: bool,
     pub island_persistent: bool,
     pub auto_start: bool,
+    pub auto_update: bool,
+    pub update_state: UpdateUiState,
     pub auto_paste: bool,
     pub quick_note_format: String,
     pub default_search_url: String,
@@ -260,6 +268,65 @@ fn build_general_rows(snap: &SettingsSnapshot) -> Vec<SettingsRow> {
     } else {
         "纯文本 (.txt)"
     };
+    let (upd_subtitle, upd_label, upd_highlight, upd_action) = match &snap.update_state {
+        UpdateUiState::Idle => (
+            "从 GitHub Releases 检查新版本并强制校验 SHA-256 完整性".to_string(),
+            "立即检查".to_string(),
+            false,
+            SettingsAction::CheckForUpdates,
+        ),
+        UpdateUiState::Checking => (
+            "正在连接 GitHub Releases 获取最新版本信息...".to_string(),
+            "检查中...".to_string(),
+            true,
+            SettingsAction::InfoOnly,
+        ),
+        UpdateUiState::UpToDate => (
+            format!("当前 v{CURRENT_VERSION} 已是最新版本"),
+            "已是最新".to_string(),
+            false,
+            SettingsAction::CheckForUpdates,
+        ),
+        UpdateUiState::Downloading { version } => (
+            format!("已发现 v{version}，正在后台流式下载并校验 SHA-256..."),
+            "下载中...".to_string(),
+            true,
+            SettingsAction::InfoOnly,
+        ),
+        UpdateUiState::Available { info } => {
+            if info.sha256sums_url.is_some() {
+                (
+                    format!("发现新版本 v{}，点击下载并校验更新包", info.version),
+                    "下载更新".to_string(),
+                    true,
+                    SettingsAction::DownloadAvailableUpdate,
+                )
+            } else {
+                (
+                    format!(
+                        "发现新版本 v{}（缺少校验清单，请前往发布页手动下载）",
+                        info.version
+                    ),
+                    "打开发布页".to_string(),
+                    true,
+                    SettingsAction::OpenReleasePage(info.html_url.clone()),
+                )
+            }
+        }
+        UpdateUiState::Ready { info, .. } => (
+            format!("v{} 已通过 SHA-256 校验，点击重启并升级", info.version),
+            "一键升级".to_string(),
+            true,
+            SettingsAction::ApplyReadyUpdate,
+        ),
+        UpdateUiState::Failed(msg) => (
+            msg.clone(),
+            "重试检查".to_string(),
+            false,
+            SettingsAction::CheckForUpdates,
+        ),
+    };
+
     vec![
         SettingsRow {
             title: "开机自动启动".to_string(),
@@ -267,6 +334,20 @@ fn build_general_rows(snap: &SettingsSnapshot) -> Vec<SettingsRow> {
             value_label: on_off(snap.auto_start).to_string(),
             highlight_value: false,
             action: SettingsAction::ToggleAutoStart,
+        },
+        SettingsRow {
+            title: format!("检查更新（当前 v{CURRENT_VERSION}）"),
+            subtitle: upd_subtitle,
+            value_label: upd_label,
+            highlight_value: upd_highlight,
+            action: upd_action,
+        },
+        SettingsRow {
+            title: "自动更新".to_string(),
+            subtitle: "启动后静默检查并在后台下载校验新版本，就绪后提示一键升级".to_string(),
+            value_label: on_off(snap.auto_update).to_string(),
+            highlight_value: false,
+            action: SettingsAction::ToggleAutoUpdate,
         },
         SettingsRow {
             title: "常驻顶栏灵动岛".to_string(),
@@ -558,6 +639,8 @@ mod tests {
             dnd_enabled: true,
             island_persistent: false,
             auto_start: true,
+            auto_update: true,
+            update_state: UpdateUiState::Idle,
             auto_paste: true,
             quick_note_format: "txt".into(),
             default_search_url: "https://www.bing.com/search?q={q}".into(),
@@ -584,7 +667,9 @@ mod tests {
         let mut s = SettingsState::default();
         s.rebuild(&snap);
         assert_eq!(s.active_tab, SettingsTab::General);
-        assert_eq!(s.rows.len(), 10);
+        assert_eq!(s.rows.len(), 12);
+        assert_eq!(s.rows[1].action, SettingsAction::CheckForUpdates);
+        assert_eq!(s.rows[2].action, SettingsAction::ToggleAutoUpdate);
 
         for _ in 0..8 {
             s.move_down();

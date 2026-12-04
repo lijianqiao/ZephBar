@@ -42,6 +42,8 @@ pub struct AppConfig {
     pub island_persistent: bool,
     /// 是否随 Windows 开机自启（HKCU Run，免管理员）
     pub auto_start: bool,
+    /// 启动后是否自动检查并在后台静默下载已校验的更新包（默认开启，不会强杀当前工作）
+    pub auto_update: bool,
     /// 闪念快捕默认文件格式："txt"（默认，记事本秒开）| "md"（Markdown 列表兼容）
     pub quick_note_format: String,
     /// 闪念快捕自定义文件路径（为空时默认写至用户数据目录 Inbox.txt / Inbox.md）
@@ -84,6 +86,7 @@ impl Default for AppConfig {
             dnd_blacklist: Vec::new(),
             island_persistent: false,
             auto_start: false,
+            auto_update: true,
             quick_note_format: "txt".to_string(),
             quick_note_path: None,
             default_search_url: "https://www.bing.com/search?q={q}".to_string(),
@@ -202,6 +205,7 @@ mod tests {
         let cfg: AppConfig = toml::from_str("rem_base_px = 14.0\nauto_paste = false\n").unwrap();
         assert_eq!(cfg.rem_base_px, 14.0);
         assert!(!cfg.auto_paste);
+        assert!(cfg.auto_update);
         assert!(cfg.dnd_enabled);
         assert_eq!(cfg.hotkey, "Alt+Space");
     }

@@ -49,6 +49,10 @@ use crate::core::scripts::{ScriptEntry, ScriptMode, execute_script, scan_scripts
 use crate::core::translate::{
     OfflineDictionary, OnlineTranslation, refresh_exchange_rates, translate_online,
 };
+use crate::core::updater::{
+    ReleaseInfo, UpdateCheckOutcome, UpdateUiState, check_latest_release,
+    download_and_verify_release, launch_update_installer,
+};
 use crate::error::{ZephError, ZephResult};
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::clipboard::{
@@ -107,6 +111,8 @@ const TIMER_TOAST_HIDE: usize = 4;
 const TIMER_TRANSLATE_DEBOUNCE: usize = 5;
 /// 定时器 ID：灵动岛倒计时秒级检查（仅存在活跃倒计时时挂载，归零立即销毁）
 const TIMER_COUNTDOWN_TICK: usize = 6;
+/// 定时器 ID：启动 5 秒后执行一次自动更新静默检查（触发后立即销毁，静默期 0% CPU）
+const TIMER_AUTO_UPDATE_DELAY: usize = 7;
 
 /// 自定义消息：Search Worker 异步检索完成
 const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
@@ -175,6 +181,15 @@ enum IoTask {
         sources: Vec<PathBuf>,
         target: ConvertTarget,
     },
+    CheckUpdate {
+        is_portable: bool,
+        manual: bool,
+    },
+    DownloadUpdate {
+        info: ReleaseInfo,
+        updates_dir: PathBuf,
+        manual: bool,
+    },
 }
 
 enum IoResult {
@@ -199,6 +214,15 @@ enum IoResult {
     },
     ConvertFinished {
         result: ZephResult<ConvertOutcome>,
+    },
+    UpdateChecked {
+        manual: bool,
+        result: ZephResult<UpdateCheckOutcome>,
+    },
+    UpdateDownloaded {
+        info: ReleaseInfo,
+        manual: bool,
+        result: ZephResult<PathBuf>,
     },
     RatesUpdated(RateTable),
 }
@@ -241,6 +265,7 @@ struct AppContext {
     tz_offset_secs: i64,
     active_timers: Vec<ActiveTimer>,
     next_timer_id: u64,
+    update_state: UpdateUiState,
 
     paths: AppPaths,
     config_store: ConfigStore,
@@ -295,6 +320,7 @@ impl AppContext {
             tz_offset_secs: local_utc_offset_secs(),
             active_timers: Vec::new(),
             next_timer_id: 1,
+            update_state: UpdateUiState::Idle,
             paths,
             config_store,
             db,
@@ -470,6 +496,8 @@ impl AppContext {
             dnd_enabled: cfg.dnd_enabled,
             island_persistent: cfg.island_persistent,
             auto_start: cfg.auto_start,
+            auto_update: cfg.auto_update,
+            update_state: self.update_state.clone(),
             auto_paste: cfg.auto_paste,
             quick_note_format: cfg.quick_note_format.clone(),
             default_search_url: cfg.default_search_url.clone(),
@@ -719,6 +747,68 @@ impl AppContext {
                         });
                     }
                     Err(err) => toast_msg = Some(format!("设置自启失败: {err}")),
+                }
+            }
+            SettingsAction::ToggleAutoUpdate => {
+                let mut cfg = self.config_store.get().clone();
+                cfg.auto_update = !cfg.auto_update;
+                let next = cfg.auto_update;
+                let _ = self.config_store.update(cfg);
+                toast_msg = Some(if next {
+                    "已开启自动更新（后台静默校验）".into()
+                } else {
+                    "已关闭自动更新".into()
+                });
+            }
+            SettingsAction::CheckForUpdates => {
+                self.dispatch_update_check(true);
+                return;
+            }
+            SettingsAction::DownloadAvailableUpdate => {
+                if let UpdateUiState::Available { info } = self.update_state.clone() {
+                    let ver = info.version.clone();
+                    self.update_state = UpdateUiState::Downloading {
+                        version: ver.clone(),
+                    };
+                    if self
+                        .io_tx
+                        .try_send(IoTask::DownloadUpdate {
+                            info,
+                            updates_dir: self.paths.updates_cache_dir(),
+                            manual: true,
+                        })
+                        .is_ok()
+                    {
+                        toast_msg = Some(format!("正在后台下载并校验 v{ver}..."));
+                    } else {
+                        self.update_state =
+                            UpdateUiState::Failed("后台任务队列繁忙，请稍后重试".into());
+                        toast_msg = Some("后台任务队列繁忙，请稍后重试".into());
+                    }
+                }
+            }
+            SettingsAction::ApplyReadyUpdate => {
+                if let UpdateUiState::Ready { info, package_path } = self.update_state.clone() {
+                    match launch_update_installer(&package_path, info.is_portable_asset) {
+                        Ok(()) => {
+                            self.hide_launcher();
+                            // SAFETY: 已拉起校验通过的安装器/更新脚本，干净退出当前进程以便替换主程序。
+                            unsafe {
+                                PostQuitMessage(0);
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            toast_msg = Some(format!("{err}"));
+                        }
+                    }
+                }
+            }
+            SettingsAction::OpenReleasePage(url) => {
+                if is_allowed_http_url(&url) {
+                    self.hide_launcher();
+                    let _ = open_path(std::path::Path::new(&url), false);
+                    return;
                 }
             }
             SettingsAction::ToggleAutoPaste => {
@@ -1412,6 +1502,46 @@ impl AppContext {
         }
     }
 
+    fn dispatch_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            if manual {
+                self.show_toast("更新任务正在进行中...");
+            }
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        self.refresh_settings_if_visible();
+        if self
+            .io_tx
+            .try_send(IoTask::CheckUpdate {
+                is_portable: self.paths.is_portable,
+                manual,
+            })
+            .is_ok()
+        {
+            if manual {
+                self.show_toast("正在检查新版本...");
+            }
+        } else {
+            self.update_state = UpdateUiState::Failed("后台任务队列繁忙，请稍后重试".into());
+            self.refresh_settings_if_visible();
+            if manual {
+                self.show_toast("后台任务队列繁忙，请稍后重试");
+            }
+        }
+    }
+
+    fn refresh_settings_if_visible(&mut self) {
+        if self.state.is_visible() && self.state.mode == IslandMode::Settings {
+            let snap = self.build_settings_snapshot();
+            self.state.settings.rebuild(&snap);
+            self.render_now();
+        }
+    }
+
     fn dispatch_clipboard_ocr(&mut self, translate: bool) {
         let Some(source) = read_clipboard_image_source() else {
             self.show_toast("剪贴板中未检测到截图或图片文件");
@@ -1623,6 +1753,88 @@ impl AppContext {
                     }
                     Err(err) => {
                         self.show_toast_for(&format!("{err}"), 3500);
+                    }
+                },
+                IoResult::UpdateChecked { manual, result } => match result {
+                    Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                        self.update_state = UpdateUiState::UpToDate;
+                        self.refresh_settings_if_visible();
+                        if manual {
+                            self.show_toast(&format!("当前已是最新版本 v{current}"));
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::Available(info)) => {
+                        let should_auto_dl =
+                            self.config_store.get().auto_update && info.sha256sums_url.is_some();
+                        if should_auto_dl {
+                            let ver = info.version.clone();
+                            self.update_state = UpdateUiState::Downloading {
+                                version: ver.clone(),
+                            };
+                            self.refresh_settings_if_visible();
+                            if self
+                                .io_tx
+                                .try_send(IoTask::DownloadUpdate {
+                                    info,
+                                    updates_dir: self.paths.updates_cache_dir(),
+                                    manual,
+                                })
+                                .is_ok()
+                            {
+                                if manual {
+                                    self.show_toast(&format!(
+                                        "发现新版本 v{ver}，正在后台下载并校验..."
+                                    ));
+                                }
+                            } else {
+                                self.update_state =
+                                    UpdateUiState::Failed("后台任务队列繁忙，请稍后重试".into());
+                                self.refresh_settings_if_visible();
+                            }
+                        } else {
+                            let ver = info.version.clone();
+                            self.update_state = UpdateUiState::Available { info };
+                            self.refresh_settings_if_visible();
+                            if manual {
+                                self.show_toast_for(
+                                    &format!("发现新版本 v{ver}，点击设置项即可下载更新"),
+                                    3000,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.update_state = UpdateUiState::Failed(msg.clone());
+                        self.refresh_settings_if_visible();
+                        if manual {
+                            self.show_toast_for(&msg, 3000);
+                        }
+                    }
+                },
+                IoResult::UpdateDownloaded {
+                    info,
+                    manual,
+                    result,
+                } => match result {
+                    Ok(package_path) => {
+                        let ver = info.version.clone();
+                        self.update_state = UpdateUiState::Ready { info, package_path };
+                        self.refresh_settings_if_visible();
+                        if !self.state.fullscreen_suppressed || manual {
+                            self.show_toast_for(
+                                &format!("新版本 v{ver} 已校验就绪，打开设置一键升级"),
+                                3500,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.update_state = UpdateUiState::Failed(msg.clone());
+                        self.refresh_settings_if_visible();
+                        if manual {
+                            self.show_toast_for(&msg, 3500);
+                        }
                     }
                 },
                 IoResult::RatesUpdated(table) => {
@@ -2392,6 +2604,25 @@ pub fn run() -> ZephResult<()> {
                         IoTask::ConvertFiles { sources, target } => IoResult::ConvertFinished {
                             result: execute_conversion(&sources, target),
                         },
+                        IoTask::CheckUpdate {
+                            is_portable,
+                            manual,
+                        } => IoResult::UpdateChecked {
+                            manual,
+                            result: check_latest_release(is_portable),
+                        },
+                        IoTask::DownloadUpdate {
+                            info,
+                            updates_dir,
+                            manual,
+                        } => {
+                            let res = download_and_verify_release(&info, &updates_dir);
+                            IoResult::UpdateDownloaded {
+                                info,
+                                manual,
+                                result: res,
+                            }
+                        }
                     };
                     let _ = tx.send(out);
                     let target = HWND(io_hwnd_raw as *mut core::ffi::c_void);
@@ -2440,6 +2671,9 @@ pub fn run() -> ZephResult<()> {
                 .map(|h| h.toggle_label().to_string())
                 .unwrap_or_else(|| ctx.config_store.get().hotkey.clone());
             ctx.show_toast(&format!("ZephBar 已就绪 · {hk_label}"));
+        }
+        if ctx.config_store.get().auto_update {
+            ctx.set_timer(TIMER_AUTO_UPDATE_DELAY, 5000);
         }
     }
 
@@ -2626,6 +2860,12 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
                 TIMER_COUNTDOWN_TICK => ctx.on_countdown_tick(),
+                TIMER_AUTO_UPDATE_DELAY => {
+                    ctx.kill_timer(TIMER_AUTO_UPDATE_DELAY);
+                    if ctx.config_store.get().auto_update {
+                        ctx.dispatch_update_check(false);
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
