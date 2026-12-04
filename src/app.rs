@@ -531,6 +531,7 @@ impl AppContext {
 
     fn open_settings_panel(&mut self) {
         self.kill_timer(TIMER_IDLE_TRIM);
+        self.kill_timer(TIMER_CARET);
         self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
         if target_dpi != self.dpi {
@@ -637,6 +638,7 @@ impl AppContext {
                     .latest_search_gen
                     .store(generation, Ordering::Release);
                 self.caret_visible = true;
+                self.set_timer(TIMER_CARET, 530);
                 self.sync_placeholder_timer();
                 self.start_anim_timer();
                 self.render_now();
@@ -1944,6 +1946,7 @@ impl AppContext {
                 self.cancel_hotkey_recording();
                 let effect = self.state.exit_settings_to_search(None);
                 self.apply_effect(effect);
+                self.set_timer(TIMER_CARET, 530);
                 return;
             }
             for (idx, tab_rect) in hdr.tab_rects.iter().enumerate() {
@@ -2125,6 +2128,7 @@ impl AppContext {
             if self.state.mode == IslandMode::Settings {
                 let effect = self.state.exit_settings_to_search(None);
                 self.apply_effect(effect);
+                self.set_timer(TIMER_CARET, 530);
             } else {
                 self.open_settings_panel();
             }
@@ -2967,13 +2971,25 @@ unsafe extern "system" fn main_wnd_proc(
             match wparam.0 {
                 TIMER_ANIM => ctx.on_anim_tick(),
                 TIMER_CARET => {
-                    ctx.caret_visible = !ctx.caret_visible;
-                    ctx.render_now();
+                    if matches!(
+                        ctx.state.mode,
+                        IslandMode::Settings | IslandMode::InlinePreview | IslandMode::Hidden
+                    ) {
+                        ctx.kill_timer(TIMER_CARET);
+                        if let Some(renderer) = &ctx.renderer {
+                            renderer.set_caret_visible(false);
+                        }
+                    } else {
+                        ctx.caret_visible = !ctx.caret_visible;
+                        if let Some(renderer) = &ctx.renderer {
+                            renderer.set_caret_visible(ctx.caret_visible);
+                        }
+                    }
                 }
                 TIMER_IDLE_TRIM => {
                     ctx.kill_timer(TIMER_IDLE_TRIM);
                     if !ctx.state.is_visible()
-                        && let Some(renderer) = &ctx.renderer
+                        && let Some(renderer) = &mut ctx.renderer
                     {
                         renderer.trim_idle_resources();
                     }

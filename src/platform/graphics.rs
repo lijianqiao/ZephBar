@@ -13,12 +13,13 @@
 //! 4. 独立微胶囊提示窗（`ToastPill`）使用 `ID2D1DCRenderTarget + UpdateLayeredWindow` 离屏绘制 32-bit 预乘
 //!    Alpha 位图，与 `WS_EX_TRANSPARENT` 完美配合做到 100% 跨进程鼠标穿透与零抢焦点。
 
-use windows::Foundation::Numerics::{Matrix3x2, Vector2};
+use windows::Foundation::Numerics::{Matrix3x2, Vector2, Vector3};
 use windows::Foundation::{IPropertyValue, PropertyValue, Size};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
+use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionEffectSourceParameter, CompositionGeometricClip,
@@ -29,15 +30,18 @@ use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, E_INVALIDARG, HWND, POINT, RECT, SIZE,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_COPY, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1DCRenderTarget, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -286,12 +290,17 @@ pub struct LiquidGlassRenderer {
     backdrop_visual: Option<SpriteVisual>,
     backdrop_clip_geom: Option<CompositionRoundedRectangleGeometry>,
     content_visual: SpriteVisual,
+    /// 独立 GPU 闪烁光标层（530ms 闪烁仅切换可见性，零 BeginDraw / 零整窗重绘）
+    caret_visual: SpriteVisual,
 
     // D3D11 / Direct2D / DirectWrite 核心设备与表面
     _d3d_device: ID3D11Device,
     dxgi_device: IDXGIDevice,
     _d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
+    /// 固定 (0,0) 原点离屏绘制上下文与缓冲（彻底消除 125%/150%/175% DPI 下 Atlas 槽位奇偶跳变）
+    offscreen_dc: ID2D1DeviceContext,
+    backbuffer: Option<ID2D1Bitmap1>,
     _graphics_device: CompositionGraphicsDevice,
     _surface: CompositionDrawingSurface,
     surface_interop: ICompositionDrawingSurfaceInterop,
@@ -394,6 +403,27 @@ impl LiquidGlassRenderer {
         content_visual.SetBrush(&surface_brush)?;
         root_visual.Children()?.InsertAtTop(&content_visual)?;
 
+        // 5b. 独立 GPU 闪烁光标 SpriteVisual（由 DWM 合成闪烁，无需每 530ms 触发整窗 Direct2D 重绘）
+        let caret_visual = compositor.CreateSpriteVisual()?;
+        let caret_color = Color {
+            A: (theme.caret.a * 255.0).round() as u8,
+            R: (theme.caret.r * 255.0).round() as u8,
+            G: (theme.caret.g * 255.0).round() as u8,
+            B: (theme.caret.b * 255.0).round() as u8,
+        };
+        let caret_brush = compositor.CreateColorBrushWithColor(caret_color)?;
+        caret_visual.SetBrush(&caret_brush)?;
+        caret_visual.SetSize(Vector2::new(
+            (1.8 * scale).round().max(2.0),
+            (24.0 * scale).round(),
+        ))?;
+        caret_visual.SetIsVisible(false)?;
+        root_visual.Children()?.InsertAtTop(&caret_visual)?;
+
+        // SAFETY: 在同一 D2D1 设备上创建固定 (0,0) 原点离屏上下文，复用全部 CachedBrushes。
+        let offscreen_dc =
+            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+
         // 6. 创建共享 DirectWrite 工厂并缓存常用系统字体样式
         // SAFETY: 共享工厂由系统管理字体缓存，不内嵌大体积中文字体。
         let dwrite_factory: IDWriteFactory =
@@ -454,10 +484,13 @@ impl LiquidGlassRenderer {
             backdrop_visual,
             backdrop_clip_geom,
             content_visual,
+            caret_visual,
             _d3d_device: d3d_device,
             dxgi_device,
             _d2d_factory: d2d_factory,
             _d2d_device: d2d_device,
+            offscreen_dc,
+            backbuffer: None,
             _graphics_device: graphics_device,
             _surface: surface,
             surface_interop,
@@ -490,6 +523,12 @@ impl LiquidGlassRenderer {
         if let Some(backdrop) = &self.backdrop_visual {
             backdrop.SetSize(Vector2::new(phys_w, phys_h))?;
         }
+        // DPI 变更时释放旧离屏缓冲，下一帧按新物理像素尺寸重建
+        // SAFETY: 解除目标绑定后安全释放离屏位图。
+        unsafe {
+            self.offscreen_dc.SetTarget(None);
+        }
+        self.backbuffer = None;
         // SAFETY: 调整 CompositionDrawingSurface 物理像素大小与窗口一致。
         unsafe {
             self.surface_interop.Resize(SIZE {
@@ -500,14 +539,60 @@ impl LiquidGlassRenderer {
         Ok(())
     }
 
-    /// 隐藏 3 秒后主动修剪闲置 DXGI 显存与驱动缓存，同时保留轻量设备确保热呼出 ≤ 16ms
-    pub fn trim_idle_resources(&self) {
+    /// 零重绘切换 GPU 独立闪烁光标可见性（530ms 闪烁 0% CPU/GPU 负载，杜绝 Atlas 槽位切换抖动）
+    pub fn set_caret_visible(&self, visible: bool) {
+        let _ = self.caret_visual.SetIsVisible(visible);
+    }
+
+    /// 隐藏 3 秒后主动释放离屏缓冲并修剪闲置 DXGI 显存，确保静默专用工作集 ≤ 12 MB
+    pub fn trim_idle_resources(&mut self) {
+        let _ = self.caret_visual.SetIsVisible(false);
+        // SAFETY: 解除绑定后再释放离屏缓冲，确保 COM 引用计数归零即刻归还显存。
+        unsafe {
+            self.offscreen_dc.SetTarget(None);
+        }
+        self.backbuffer = None;
         if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
             // SAFETY: Trim 为 DXGI 1.3 标准空闲内存归还提示，不会销毁活跃设备上下文。
             unsafe {
                 dxgi3.Trim();
             }
         }
+    }
+
+    fn ensure_backbuffer(&mut self) -> ZephResult<ID2D1Bitmap1> {
+        if let Some(ref bmp) = self.backbuffer {
+            return Ok(bmp.clone());
+        }
+        let scale = self.dpi as f32 / 96.0;
+        let phys_w = (WINDOW_LOGICAL_WIDTH * scale).ceil().max(1.0) as u32;
+        let phys_h = (WINDOW_LOGICAL_HEIGHT * scale).ceil().max(1.0) as u32;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi as f32,
+            dpiY: self.dpi as f32,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: offscreen_dc 与当前设备绑定，尺寸非零且创建 D2D1_BITMAP_OPTIONS_TARGET 离屏目标位图。
+        let bmp = unsafe {
+            self.offscreen_dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: phys_w,
+                        height: phys_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .map_err(map_device_error)?
+        };
+        self.backbuffer = Some(bmp.clone());
+        Ok(bmp)
     }
 
     /// 设备丢失时重建自身
@@ -555,27 +640,16 @@ impl LiquidGlassRenderer {
             ))?;
         }
 
-        // 2. 通过 ICompositionDrawingSurfaceInterop::BeginDraw 获取 Direct2D DeviceContext
-        let mut update_offset = POINT::default();
-        // SAFETY: BeginDraw 成功后立刻交由 SurfaceDrawGuard 托管，保证任何分支都会调用 EndDraw。
-        let dc: ID2D1DeviceContext =
-            match unsafe { self.surface_interop.BeginDraw(None, &raw mut update_offset) } {
-                Ok(dc) => dc,
-                Err(err) => return Err(map_device_error(err)),
-            };
-        let _guard = SurfaceDrawGuard {
-            interop: &self.surface_interop,
-        };
-
-        // SAFETY: BeginDraw 返回的 ID2D1DeviceContext 已处于绘图状态；需按逻辑 DPI 缩放并叠加 Atlas 偏移。
+        // 2. 先在固定 (0, 0) 原点的离屏 ID2D1Bitmap1 上完成全部矢量与 ClearType 文字绘制：
+        //    彻底隔绝 DirectComposition Atlas 随机 update_offset 导致的 125%/150%/175% DPI 1px 基线跳变
+        let backbuffer = self.ensure_backbuffer()?;
+        let dc = self.offscreen_dc.clone();
+        // SAFETY: offscreen_dc 仅在 UI STA 单线程内使用，BeginDraw/EndDraw 严格成对并在结束后解绑目标位图。
         let caret_pos = unsafe {
+            dc.SetTarget(&backbuffer);
+            dc.BeginDraw();
             dc.SetDpi(self.dpi as f32, self.dpi as f32);
-            // update_offset 为物理像素偏移，除以 scale 转为 DIP 坐标后再应用平移矩阵
-            let offset_dip_x = update_offset.x as f32 / scale;
-            let offset_dip_y = update_offset.y as f32 / scale;
-            dc.SetTransform(&Matrix3x2::translation(offset_dip_x, offset_dip_y));
-
-            // 清除透明画布
+            dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -583,25 +657,83 @@ impl LiquidGlassRenderer {
                 a: 0.0,
             }));
 
-            self.draw_capsule_chrome(&dc, &layout)?;
-            if state.mode == IslandMode::Settings {
-                self.draw_settings_panel(&dc, &layout, state)?;
-                None
-            } else {
-                let c = self.draw_search_bar(&dc, &layout, state, caret_visible, scale)?;
-                if state.mode == IslandMode::InlinePreview {
-                    self.draw_inline_preview(&dc, &layout, state)?;
+            let draw_res: ZephResult<Option<CaretPixelPos>> = (|| {
+                self.draw_capsule_chrome(&dc, &layout)?;
+                let clip_rect = D2D_RECT_F {
+                    left: layout.capsule.left,
+                    top: layout.capsule.top,
+                    right: layout.capsule.right,
+                    bottom: layout.capsule.bottom,
+                };
+                dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let inner_res = if state.mode == IslandMode::Settings {
+                    self.draw_settings_panel(&dc, &layout, state)?;
+                    Ok(None)
                 } else {
-                    self.draw_mode_bar(&dc, &layout, state)?;
-                    self.draw_candidate_list(&dc, &layout, state)?;
-                    self.draw_submenu(&dc, &layout, state)?;
-                    if let Some(pending) = &state.pending_confirm {
-                        self.draw_confirm_overlay(&dc, &layout, &pending.title)?;
+                    let c = self.draw_search_bar(&dc, &layout, state, scale)?;
+                    if state.mode == IslandMode::InlinePreview {
+                        self.draw_inline_preview(&dc, &layout, state)?;
+                        Ok(None)
+                    } else {
+                        self.draw_mode_bar(&dc, &layout, state)?;
+                        self.draw_candidate_list(&dc, &layout, state)?;
+                        self.draw_submenu(&dc, &layout, state)?;
+                        if let Some(pending) = &state.pending_confirm {
+                            self.draw_confirm_overlay(&dc, &layout, &pending.title)?;
+                        }
+                        Ok(c)
                     }
-                }
-                c
-            }
+                };
+                dc.PopAxisAlignedClip();
+                inner_res
+            })();
+
+            let end_res = dc.EndDraw(None, None).map_err(map_device_error);
+            dc.SetTarget(None);
+            end_res?;
+            draw_res?
         };
+
+        // 3. 将固定原点离屏位图按 1:1 整数物理像素直接 SOURCE_COPY 到 DirectComposition Atlas 槽位
+        let mut update_offset = POINT::default();
+        // SAFETY: BeginDraw 成功后立刻交由 SurfaceDrawGuard 托管，保证任何分支都会调用 EndDraw。
+        let surface_dc: ID2D1DeviceContext =
+            match unsafe { self.surface_interop.BeginDraw(None, &raw mut update_offset) } {
+                Ok(dc) => dc,
+                Err(err) => return Err(map_device_error(err)),
+            };
+        let _guard = SurfaceDrawGuard {
+            interop: &self.surface_interop,
+        };
+        // SAFETY: SetDpi(96) + Identity 变换保证 update_offset 为精确整数物理像素，零浮点除法与二次采样。
+        unsafe {
+            surface_dc.SetDpi(96.0, 96.0);
+            surface_dc.SetTransform(&Matrix3x2::identity());
+            surface_dc.DrawImage(
+                &backbuffer,
+                Some(&Vector2 {
+                    x: update_offset.x as f32,
+                    y: update_offset.y as f32,
+                }),
+                None,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                D2D1_COMPOSITE_MODE_SOURCE_COPY,
+            );
+        }
+
+        // 4. 同步独立 GPU 闪烁光标层坐标与可见性
+        if let Some(pos) = caret_pos {
+            let _ = self
+                .caret_visual
+                .SetOffset(Vector3::new(pos.x as f32, pos.y as f32, 0.0));
+            let _ = self.caret_visual.SetSize(Vector2::new(
+                (1.8 * scale).round().max(2.0),
+                (24.0 * scale).round(),
+            ));
+            let _ = self.caret_visual.SetIsVisible(caret_visible);
+        } else {
+            let _ = self.caret_visual.SetIsVisible(false);
+        }
 
         Ok(caret_pos)
     }
@@ -684,13 +816,12 @@ impl LiquidGlassRenderer {
         Ok(())
     }
 
-    /// 绘制搜索框内容（极简搜索图标、文本/占位符、选区、闪烁光标、IME 预编辑下划线）并返回光标物理坐标
+    /// 绘制搜索框内容（极简搜索图标、文本/占位符、选区、IME 预编辑下划线）并返回光标物理坐标（光标由独立 GPU 层闪烁）
     unsafe fn draw_search_bar(
         &self,
         dc: &ID2D1DeviceContext,
         layout: &IslandLayout,
         state: &IslandState,
-        caret_visible: bool,
         scale: f32,
     ) -> ZephResult<Option<CaretPixelPos>> {
         let bar = layout.search_text_rect;
@@ -831,14 +962,8 @@ impl LiquidGlassRenderer {
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
 
-                // 空态也绘制闪烁光标并回传精确坐标，确保一上来直接打中文时候选框位置精准
+                // 空态回传精确光标坐标，交由独立 GPU 光标层与 IMM32 候选框同步
                 let caret_top = bar.top + (text_height - 24.0) * 0.5;
-                if caret_visible {
-                    dc.FillRoundedRectangle(
-                        &to_rounded_rect(RectF::from_xywh(text_left, caret_top, 1.8, 24.0), 0.9),
-                        &self.brushes.caret,
-                    );
-                }
                 return Ok(Some(CaretPixelPos {
                     x: (text_left * scale).round() as i32,
                     y: (caret_top * scale).round() as i32,
@@ -910,7 +1035,7 @@ impl LiquidGlassRenderer {
                 );
             }
 
-            // 4. 精确计算并绘制输入光标，同时返回物理坐标给 IMM32
+            // 4. 精确计算输入光标坐标，交由独立 GPU 光标层闪烁并回传物理坐标给 IMM32
             let mut caret_x_rel = 0.0f32;
             let mut caret_y_rel = 0.0f32;
             let mut metrics = DWRITE_HIT_TEST_METRICS::default();
@@ -923,12 +1048,6 @@ impl LiquidGlassRenderer {
             );
             let caret_x = (text_left + caret_x_rel).min(bar.right);
             let caret_top = bar.top + (text_height - 24.0) * 0.5;
-            if caret_visible {
-                dc.FillRoundedRectangle(
-                    &to_rounded_rect(RectF::from_xywh(caret_x, caret_top, 1.8, 24.0), 0.9),
-                    &self.brushes.caret,
-                );
-            }
 
             Ok(Some(CaretPixelPos {
                 x: (caret_x * scale).round() as i32,

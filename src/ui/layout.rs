@@ -367,8 +367,8 @@ pub fn compute_frame_layout_ex(
         .min(capsule_width * 0.5)
         .min(capsule_height * 0.5);
 
-    // 搜索栏文本区域：直接输出真实文本起点（放大镜中心在 left+28），彻底解除布局层与渲染层的偏移耦合
-    let bar_bottom = (capsule.top + SEARCH_BAR_HEIGHT).min(capsule.bottom);
+    // 搜索栏文本区域：始终保持固定 SEARCH_BAR_HEIGHT，避免呼出动画前 30ms 内居中文字随高度压缩上下滑动（溢出由裁剪框处理）
+    let bar_bottom = capsule.top + SEARCH_BAR_HEIGHT;
     let mut text_left = capsule.left + 50.0;
     let prefix_pill_rect = prefix_label.map(|label| {
         let pill_w = (label.chars().count() as f32 * 12.5 + 20.0).max(46.0);
