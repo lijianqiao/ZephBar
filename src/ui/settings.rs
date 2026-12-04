@@ -1,9 +1,9 @@
-//! 原生三分栏配置中心模型、热键按键录制状态与滚动窗口导航（Pure Safe Rust）
+//! 原生四分栏配置中心模型、热键按键录制状态与滚动窗口导航（Pure Safe Rust）
 //!
 //! 实现流程：
-//! 1. 按「常规 · 快捷键与指令 · 引擎与服务」三个顶部分栏清晰归类全部配置项，保持 Linear 式克制排版；
-//! 2. 支持 `Up`/`Down`、鼠标滚轮翻页，`Left`/`Right`/`Tab` 或鼠标单击切换顶部分栏，`Enter`/`Click` 触发对应 `SettingsAction`；
-//! 3. 在「快捷键与指令」分栏支持点击进入组合键录制态、管理用户自定义 `/` 指令并速查全部内置 `/` 指令与面板热键。
+//! 1. 按「常规 · 快捷键 · 搜索语法 · 引擎」四个顶部分栏清晰归类全部配置项与语法速查，保持 Linear 式克制排版；
+//! 2. 支持 `Up`/`Down`、鼠标滚轮翻页，`Left`/`Right`/`Tab`/`Ctrl+1~4` 或鼠标单击切换顶部分栏，`Enter`/`Click` 触发对应 `SettingsAction`；
+//! 3. 在「快捷键」分栏支持点击录制组合键与自定义 `/` 指令，在「搜索语法」分栏点击任意语法条目可直接回填示例到搜索框体验。
 
 use crate::core::updater::{CURRENT_VERSION, UpdateUiState};
 use crate::service::ServiceStateKind;
@@ -18,14 +18,16 @@ pub enum SettingsTab {
     #[default]
     General,
     Shortcuts,
+    SearchSyntax,
     Engines,
 }
 
 /// 顶部分栏定义（顺序与界面胶囊渲染严格一致）
 pub const SETTINGS_TABS: &[(SettingsTab, &str)] = &[
     (SettingsTab::General, "常规"),
-    (SettingsTab::Shortcuts, "快捷键与指令"),
-    (SettingsTab::Engines, "引擎与服务"),
+    (SettingsTab::Shortcuts, "快捷键"),
+    (SettingsTab::SearchSyntax, "搜索语法"),
+    (SettingsTab::Engines, "引擎"),
 ];
 
 impl SettingsTab {
@@ -33,7 +35,8 @@ impl SettingsTab {
         match self {
             Self::General => 0,
             Self::Shortcuts => 1,
-            Self::Engines => 2,
+            Self::SearchSyntax => 2,
+            Self::Engines => 3,
         }
     }
 
@@ -41,7 +44,8 @@ impl SettingsTab {
         match idx {
             0 => Some(Self::General),
             1 => Some(Self::Shortcuts),
-            2 => Some(Self::Engines),
+            2 => Some(Self::SearchSyntax),
+            3 => Some(Self::Engines),
             _ => None,
         }
     }
@@ -141,7 +145,7 @@ impl SettingsState {
         self.rebuild(snap);
     }
 
-    /// 按方向循环切换三个顶部分栏
+    /// 按方向循环切换四个顶部分栏
     pub fn cycle_tab(&mut self, delta: isize, snap: &SettingsSnapshot) {
         let len = SETTINGS_TABS.len() as isize;
         let cur = self.active_tab.index() as isize;
@@ -161,6 +165,7 @@ impl SettingsState {
         self.rows = match self.active_tab {
             SettingsTab::General => build_general_rows(snap),
             SettingsTab::Shortcuts => build_shortcut_rows(snap, self.recording_hotkey),
+            SettingsTab::SearchSyntax => build_search_syntax_rows(),
             SettingsTab::Engines => build_engine_rows(snap),
         };
 
@@ -540,6 +545,79 @@ fn build_shortcut_rows(
     rows
 }
 
+fn build_search_syntax_rows() -> Vec<SettingsRow> {
+    let entries: &[(&str, &str, &str, Option<&str>)] = &[
+        (
+            "布尔逻辑：空格(与) · |(或) · !(非)",
+            "例：rust cargo | *.rs | *.toml | !target（优先级：! > 与 > |）",
+            "试用示例",
+            Some("<*.rs | *.toml> !target"),
+        ),
+        (
+            "精确短语与分组：\"...\" · <...> · (...)",
+            "双引号匹配含空格完整串，尖括号或圆括号控制布尔优先级",
+            "试用示例",
+            Some("<doc: | img:> !\"temp\""),
+        ),
+        (
+            "通配符与正则：* · ? · regex:",
+            "* 匹配任意字符、? 匹配单字符，regex:^report_\\d{4} 支持正则匹配",
+            "试用示例",
+            Some("report_*.pdf"),
+        ),
+        (
+            "文件类型宏：doc: img: video: audio:",
+            "内置后缀快捷前缀，还支持 image: zip: exe: folder:（仅目录）",
+            "试用示例",
+            Some("doc: "),
+        ),
+        (
+            "时间过滤：dm:(修改) · dc:(创建)",
+            "支持 today / yesterday / last7days、比较符 >2026-11-01 与区间 a..b",
+            "试用示例",
+            Some("dm:last7days"),
+        ),
+        (
+            "体积与空文件：size: · empty:",
+            "支持 >100mb / <500kb / 10mb..50mb 区间，empty: 筛空文件",
+            "试用示例",
+            Some("size:>10mb"),
+        ),
+        (
+            "路径、后缀与正文：path: ext: content:",
+            "path: 匹配完整路径 · ext:rs;py 精确多后缀 · content: 全文扫描",
+            "试用示例",
+            Some("ext:rs;toml "),
+        ),
+        (
+            "匹配修饰符与拼音：case: · ww: · pinyin:",
+            "可叠加前缀：区分大小写 / 全字匹配 / 中文首字母与全拼（如 pinyin:sn）",
+            "试用示例",
+            Some("pinyin:"),
+        ),
+        (
+            "查询执行优先级优化（自动生效）",
+            "按代价升序重排：内存属性/宏 → 文件名/拼音 → 路径 → 磁盘 content:",
+            "自动优化",
+            None,
+        ),
+    ];
+
+    entries
+        .iter()
+        .map(|&(title, subtitle, label, prefill)| SettingsRow {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            value_label: label.to_string(),
+            highlight_value: false,
+            action: match prefill {
+                Some(p) => SettingsAction::PrefillCommand(p.to_string()),
+                None => SettingsAction::InfoOnly,
+            },
+        })
+        .collect()
+}
+
 fn build_engine_rows(snap: &SettingsSnapshot) -> Vec<SettingsRow> {
     let svc_label = match snap.service_state {
         ServiceStateKind::Running => "运行中 · 卸载",
@@ -692,10 +770,19 @@ mod tests {
         assert!(s.rows[0].highlight_value);
         assert_eq!(s.rows[0].value_label, "请按键...");
 
-        // 切换到「引擎与服务」分栏
+        // 切换到「搜索语法」分栏，验证 6 类语法说明与点击回填示例
+        s.cycle_tab(1, &snap);
+        assert_eq!(s.active_tab, SettingsTab::SearchSyntax);
+        assert_eq!(s.recording_hotkey, None);
+        assert_eq!(s.rows.len(), 9);
+        assert!(matches!(
+            s.rows[0].action,
+            SettingsAction::PrefillCommand(ref p) if p.contains("|")
+        ));
+
+        // 切换到「引擎」分栏
         s.cycle_tab(1, &snap);
         assert_eq!(s.active_tab, SettingsTab::Engines);
-        assert_eq!(s.recording_hotkey, None);
         assert_eq!(s.rows.len(), 6);
     }
 }

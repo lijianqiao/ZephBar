@@ -2004,9 +2004,9 @@ impl AppContext {
             return;
         }
 
-        // 配置中心内支持 ← / → / Tab / Ctrl+1~3 快速切换三大分栏
+        // 配置中心内支持 ← / → / Tab / Ctrl+1~4 快速切换四大分栏
         if self.state.mode == IslandMode::Settings {
-            if ctrl && (0x31..=0x33).contains(&vk) {
+            if ctrl && (0x31..=0x34).contains(&vk) {
                 let idx = (vk - 0x31) as usize;
                 if let Some(tab) = SettingsTab::from_index(idx) {
                     let snap = self.build_settings_snapshot();

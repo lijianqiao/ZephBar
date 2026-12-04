@@ -107,12 +107,12 @@ pub struct IslandLayout {
     pub submenu_rect: Option<RectF>,
 }
 
-/// 配置中心顶部导航栏（返回按钮 + 3 枚分栏胶囊）布局区域
+/// 配置中心顶部导航栏（返回按钮 + 4 枚分栏胶囊）布局区域
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsHeaderLayout {
     pub back_btn_rect: RectF,
     pub title_rect: RectF,
-    pub tab_rects: [RectF; 3],
+    pub tab_rects: [RectF; 4],
 }
 
 /// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸
@@ -170,25 +170,27 @@ pub fn compute_target_settings() -> CapsuleTarget {
     }
 }
 
-/// 计算配置中心顶栏（返回按钮 + 3 枚分栏胶囊：常规 / 快捷键与指令 / 引擎与服务）
+/// 计算配置中心顶栏（返回按钮 + 4 枚分栏胶囊：常规 / 快捷键 / 搜索语法 / 引擎）
 pub fn compute_settings_header_layout(capsule: RectF) -> SettingsHeaderLayout {
     let back_btn_rect = RectF::from_xywh(capsule.left + 16.0, capsule.top + 12.0, 28.0, 26.0);
-    let title_rect = RectF::from_xywh(capsule.left + 48.0, capsule.top + 12.0, 128.0, 26.0);
+    let title_rect = RectF::from_xywh(capsule.left + 48.0, capsule.top + 12.0, 100.0, 26.0);
     let tab_h = 26.0;
     let tab_y = capsule.top + 12.0;
     let gap = 6.0;
-    let w0 = 58.0;
-    let w1 = 104.0;
-    let w2 = 86.0;
-    let total_tabs_w = w0 + w1 + w2 + gap * 2.0;
+    let w0 = 54.0;
+    let w1 = 68.0;
+    let w2 = 76.0;
+    let w3 = 54.0;
+    let total_tabs_w = w0 + w1 + w2 + w3 + gap * 3.0;
     let start_x = capsule.right - 16.0 - total_tabs_w;
     let tab0 = RectF::from_xywh(start_x, tab_y, w0, tab_h);
     let tab1 = RectF::from_xywh(tab0.right + gap, tab_y, w1, tab_h);
     let tab2 = RectF::from_xywh(tab1.right + gap, tab_y, w2, tab_h);
+    let tab3 = RectF::from_xywh(tab2.right + gap, tab_y, w3, tab_h);
     SettingsHeaderLayout {
         back_btn_rect,
         title_rect,
-        tab_rects: [tab0, tab1, tab2],
+        tab_rects: [tab0, tab1, tab2, tab3],
     }
 }
 

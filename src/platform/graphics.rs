@@ -1261,7 +1261,7 @@ impl LiquidGlassRenderer {
         Ok(())
     }
 
-    /// 绘制原生三分栏配置中心面板（常规 · 快捷键与指令 · 引擎与服务）
+    /// 绘制原生四分栏配置中心面板（常规 · 快捷键 · 搜索语法 · 引擎）
     unsafe fn draw_settings_panel(
         &self,
         dc: &ID2D1DeviceContext,
@@ -1299,7 +1299,7 @@ impl LiquidGlassRenderer {
                 hdr.title_rect,
             )?;
 
-            // 顶部 3 枚极简分栏胶囊
+            // 顶部 4 枚极简分栏胶囊
             for (idx, (&(tab, label), &tab_rect)) in
                 SETTINGS_TABS.iter().zip(hdr.tab_rects.iter()).enumerate()
             {

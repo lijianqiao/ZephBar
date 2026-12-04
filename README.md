@@ -43,10 +43,11 @@ Press `Alt + Space` anywhere on Windows to expand a translucent Liquid Glass Dyn
   - Windows 10 (`1903+`): clean translucent fallback with crisp ClearType text and smooth springs.
   - Native **IMM32 IME support** so Chinese / CJK candidate popups follow the exact cursor coordinates.
   - Click-through Dynamic Island toast pills (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) that never steal focus.
-- **3-Tier Full-Disk File Search (Automatic Priority)**
+- **3-Tier Full-Disk File Search + Structured Query Parser**
   1. **Optional `ZephIndexSvc` Read-Only USN Service**: NTFS MFT / USN Journal in-memory flat index via ACL-restricted named pipe (`\\.\pipe\ZephIndexSvc`) — zero network, zero UI, zero script access.
   2. **Everything IPC Bridge**: automatically queries running Everything 1.5a / 1.4 instances with zero duplicate memory, gracefully falling back if UIPI blocks elevated instances.
-  3. **Built-in Non-Admin Local Index (`file_index.zidx`)**: multi-threaded `FindFirstFileExW` + `ReadDirectoryChangesW` incremental delta + read-only `mmap` + `memchr` SIMD + 4-core parallel search.
+  3. **Built-in Non-Admin Local Index (`file_index.zidx` v2)**: multi-threaded `FindFirstFileExW` + `ReadDirectoryChangesW` incremental delta + read-only `mmap` + `memchr` SIMD + 4-core parallel search with inline `mtime` / `ctime` / `file_size` metadata.
+  4. **6 Structured Query Capabilities & Cost-Based Reordering**: supports boolean logic & grouping (space `AND` / `|` `OR` / `!` `NOT` / `"..."` / `<...>` / `(...)`), `*`/`?` wildcards & `regex:`, preset macros (`doc:`, `img:`/`image:`, `video:`, `audio:`, `zip:`, `exe:`, `folder:`), metadata & content filters (`dm:`, `dc:`, `size:`, `empty:`, `path:`, `ext:rs;py`, `content:`), stackable match modifiers (`case:`, `ww:`, `pinyin:` for Chinese initials & full Pinyin), and automatic AST cost-based reordering (`in-memory metadata/macros → filename/pinyin → path → disk content:`).
 - **Instant App Launcher**
   - Indexes Start Menu / Desktop `.lnk` shortcuts, `PATH` executables, and Microsoft Store / UWP apps (`shell:AppsFolder`), with Pinyin initials (`wx` → 微信, `vsc` → Visual Studio Code) and SQLite **Frecency** ranking.
 - **Real-Time Calculator & Unit/Currency Converter**
@@ -56,8 +57,9 @@ Press `Alt + Space` anywhere on Windows to expand a translucent Liquid Glass Dyn
   - **Dual-Track Online Translation & Screenshot OCR Translation**: works out-of-the-box via free public translation (MyMemory) with zero key required, or automatically switches to your custom OpenAI-compatible LLM / DeepL endpoint (API keys stored exclusively in **Windows Credential Manager**). Powered by Windows' built-in **`Windows.Media.Ocr`**, paste any screenshot (`Ctrl + V`) or invoke within 10s of screenshotting to extract text (`/ocr`) and translate offline-to-online instantly.
 - **Slash Command Dropdown (`/`) & Custom Shortcuts**
   - Type `/` to open a searchable command menu with clear names and descriptions, plus `/add` to bind your own custom `/` commands (websites, `{q}` search templates with automatic root-homepage fallback, or local folders/apps) and automatic web search fallback when no local file matches.
-- **3-Tab Settings Center & Click-to-Record Hotkeys**
-  - Click the top-right gear icon in the search bar (or press `Ctrl + ,`) to manage **General**, **Shortcuts & Commands** (click any hotkey row to record a new shortcut live with conflict rollback), and **Engines & Services**.
+- **4-Tab Settings Center, Click-to-Record Hotkeys & Verified Auto-Update**
+  - Click the top-right gear icon in the search bar (or press `Ctrl + ,`) to manage **General**, **Shortcuts**, **Search Syntax** (interactive reference with one-click example prefill), and **Engines** (`Ctrl + 1~4` to switch tabs).
+  - Includes **Check for Updates** and **Auto-Update** toggles powered by native `WinHTTP` streaming downloads with mandatory `SHA256SUMS.txt` integrity verification before one-click upgrade.
 - **Privacy-First Clipboard History & Plain-Text Quick Note**
   - Zero-polling `WM_CLIPBOARDUPDATE` listener supporting text, hex colors (with live color swatches), file paths, and WIC-compressed image thumbnails.
   - Automatically skips password managers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `Clipboard Viewer Ignore`) and configurable app blacklists.
@@ -96,7 +98,7 @@ Get-FileHash .\ZephBar-v0.1.0-windows-x64-setup.exe -Algorithm SHA256
 | :--- | :--- |
 | `Alt + Space` | Toggle ZephBar on the monitor under your cursor *(customizable in Settings)* |
 | `Ctrl + Shift + V` | Open Clipboard History directly *(customizable in Settings)* |
-| `Ctrl + ,` / Top-Right Gear | Open the 3-Tab Settings Center (General / Shortcuts & Commands / Engines) |
+| `Ctrl + ,` / Top-Right Gear | Open the 4-Tab Settings Center (General / Shortcuts / Search Syntax / Engines, `Ctrl + 1~4`) |
 | `Ctrl + 1` ~ `Ctrl + 5` | Switch Mode Bar tabs: **Search · Calc · Translate · Commands · Quick Note** |
 | `Ctrl + C / X / V` | Copy / cut / paste text — or paste a screenshot (`Ctrl + V`) to OCR & translate |
 | `←` / `→` (empty input) | Cycle through the 5 Mode Bar tabs (or switch Settings tabs) |
@@ -106,6 +108,17 @@ Get-FileHash .\ZephBar-v0.1.0-windows-x64-setup.exe -Algorithm SHA256
 | `/` | Open interactive Slash Command dropdown (`/f`, `/dir`, `/tr`, `/ocr`, `/conv`, `/timer`, `/w`, `/port`, `/ts`, `/uuid`, `/pwd`, `/json`, `/add`, `/lock`, `/ip`, etc.) |
 | `/add <cmd> [title] <url\|path>` | Add a custom `/` command (e.g. `/add bing Bing https://www.bing.com/search?q={q}`) |
 | `f ` / `dir ` / `calc ` / `tr ` / `cc ` / `n ` | Classic fast prefixes (fully preserved alongside `/` commands) |
+
+### Structured File Query Syntax (Also Interactive Inside Settings → Search Syntax)
+
+| Capability | Examples | Notes |
+| :--- | :--- | :--- |
+| **Boolean & Grouping** | `rust cargo` · `*.rs \| *.toml` · `!target` · `"my doc"` · `<a \| b>` / `(a \| b)` | Space = AND, `\|` = OR, `!` = NOT (`!` > AND > `\|`), quotes for phrases |
+| **Wildcards & Regex** | `report_*.pdf` · `log_??.txt` · `regex:^report_\d{4}` | `*` any chars, `?` single char, linear-time `regex:` |
+| **Preset Macros** | `doc:` · `img:` / `image:` · `video:` · `audio:` · `zip:` · `exe:` · `folder:` | Built-in extension groups without manual lists |
+| **Metadata & Content** | `dm:today` / `dc:last7days` / `dm:2026-11-01..2026-12-01` · `size:>100mb` / `10mb..50mb` / `empty:` · `path:` · `ext:rs;py` · `content:` | Filter by modified/created time, size, full path, extensions, or file text |
+| **Modifiers & Pinyin** | `case:README` · `ww:main` · `pinyin:sn` / `pinyin:shannian` | Stackable case-sensitive, whole-word, and Chinese Pinyin initials/full matching |
+| **Cost Reordering** | Automatic AST optimization | In-memory metadata/macros → filename/Pinyin → path → disk `content:` |
 
 ---
 
