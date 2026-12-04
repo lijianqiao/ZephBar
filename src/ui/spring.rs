@@ -123,7 +123,6 @@ impl IslandSprings {
         self.keycap_opacity.snap(0.0);
     }
 
-    #[allow(dead_code)]
     pub fn snap_mode_slider(&mut self, x: f32) {
         self.mode_slider_x.snap(x);
     }
@@ -132,6 +131,11 @@ impl IslandSprings {
     pub fn snap_selection(&mut self, y: f32, h: f32) {
         self.sel_y.snap(y);
         self.sel_h.snap(h);
+    }
+
+    /// 检查是否仍有任一弹簧通道尚未收敛，用于按需唤醒动画定时器
+    pub fn is_animating(&self) -> bool {
+        !self.is_settled()
     }
 
     /// 步进所有通道，只要有任一通道仍在运动即返回 true；全静止后调用方即可销毁动画定时器
@@ -147,7 +151,6 @@ impl IslandSprings {
         w || h || r || a || m || sy || sh || k
     }
 
-    #[cfg(test)]
     pub fn is_settled(&self) -> bool {
         self.width.is_settled()
             && self.height.is_settled()

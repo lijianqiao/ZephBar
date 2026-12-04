@@ -14,21 +14,27 @@ pub const CAPSULE_TOP_MARGIN: f32 = 14.0;
 /// 展开态液态玻璃条标准逻辑宽度
 pub const CAPSULE_EXPANDED_WIDTH: f32 = 640.0;
 /// 搜索栏单行高度
-pub const SEARCH_BAR_HEIGHT: f32 = 58.0;
-/// 顶部模式选择胶囊条高度（搜索 · 计算 · 翻译 · 指令 · 速记）
-pub const MODE_BAR_HEIGHT: f32 = 36.0;
+pub const SEARCH_BAR_HEIGHT: f32 = 54.0;
+/// 顶部模式选择磨砂轨道区域高度（搜索 · 计算 · 翻译 · 指令 · 速记）
+pub const MODE_BAR_HEIGHT: f32 = 38.0;
 /// 搜索栏 + 模式选择条合并头部高度
 pub const HEADER_TOTAL_HEIGHT: f32 = SEARCH_BAR_HEIGHT + MODE_BAR_HEIGHT;
-/// 单条候选行高度
+/// 顶部模式磨砂轨道内单个页签尺寸与间距
+pub const MODE_TAB_COUNT: usize = 5;
+pub const MODE_PILL_WIDTH: f32 = 58.0;
+pub const MODE_PILL_HEIGHT: f32 = 24.0;
+pub const MODE_PILL_GAP: f32 = 4.0;
+pub const MODE_RAIL_PAD: f32 = 3.0;
+/// 单条候选行高度（将在 Phase C 进一步升级为非选中 40 / 选中 56 变高模型）
 pub const LIST_ROW_HEIGHT: f32 = 50.0;
 /// 列表上下内边距
 pub const LIST_PADDING_Y: f32 = 8.0;
 /// 二级动作栏高度
-pub const SUBMENU_HEIGHT: f32 = 42.0;
+pub const SUBMENU_HEIGHT: f32 = 40.0;
 /// 仅搜索栏时的胶囊圆角半径
-pub const CORNER_RADIUS_BAR: f32 = 24.0;
+pub const CORNER_RADIUS_BAR: f32 = 22.0;
 /// 展开列表时的液态玻璃圆角半径
-pub const CORNER_RADIUS_EXPANDED: f32 = 22.0;
+pub const CORNER_RADIUS_EXPANDED: f32 = 20.0;
 /// 独立状态微胶囊（ToastPill）逻辑尺寸
 pub const TOAST_WIDTH: f32 = 240.0;
 pub const TOAST_HEIGHT: f32 = 38.0;
@@ -100,6 +106,8 @@ pub struct IslandLayout {
     pub search_text_rect: RectF,
     /// 搜索栏最右侧的设置齿轮图标按钮区域
     pub settings_btn_rect: Option<RectF>,
+    /// 顶部 5 枚模式胶囊共用的轻薄磨砂底轨区域
+    pub mode_rail_rect: Option<RectF>,
     /// 搜索框下方的 5 枚模式选择胶囊区域（搜索 / 计算 / 翻译 / 指令 / 速记）
     pub mode_pill_rects: Vec<RectF>,
     pub divider_y: Option<f32>,
@@ -113,6 +121,11 @@ pub struct SettingsHeaderLayout {
     pub back_btn_rect: RectF,
     pub title_rect: RectF,
     pub tab_rects: [RectF; 4],
+}
+
+/// 计算第 `idx` 枚顶部模式滑块相对于 `mode_rail_rect.left` 的目标横坐标
+pub const fn mode_tab_rel_x(idx: usize) -> f32 {
+    MODE_RAIL_PAD + idx as f32 * (MODE_PILL_WIDTH + MODE_PILL_GAP)
 }
 
 /// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸
@@ -231,15 +244,15 @@ pub fn compute_frame_layout(
         .min(capsule_width * 0.5)
         .min(capsule_height * 0.5);
 
-    // 搜索栏文本区域：左右保留 24px 呼吸留白；若存在前缀胶囊则在其右侧预留宽度
+    // 搜索栏文本区域：直接输出真实文本起点（放大镜中心在 left+28），彻底解除布局层与渲染层的偏移耦合
     let bar_bottom = (capsule.top + SEARCH_BAR_HEIGHT).min(capsule.bottom);
-    let mut text_left = capsule.left + 24.0;
+    let mut text_left = capsule.left + 50.0;
     let prefix_pill_rect = prefix_label.map(|label| {
-        let pill_w = (label.chars().count() as f32 * 14.0 + 22.0).max(54.0);
-        let pill_h = 28.0;
+        let pill_w = (label.chars().count() as f32 * 12.5 + 20.0).max(46.0);
+        let pill_h = 24.0;
         let pill_y = capsule.top + (SEARCH_BAR_HEIGHT - pill_h) * 0.5;
-        let pill_x = capsule.left + 52.0;
-        text_left = pill_x + pill_w - 20.0;
+        let pill_x = capsule.left + 48.0;
+        text_left = pill_x + pill_w + 10.0;
         RectF::from_xywh(pill_x, pill_y, pill_w, pill_h)
     });
 
@@ -253,7 +266,7 @@ pub fn compute_frame_layout(
             )
         });
     let text_right = settings_btn_rect
-        .map(|r| r.left - 8.0)
+        .map(|r| r.left - 10.0)
         .unwrap_or(capsule.right - 24.0);
 
     let search_text_rect = RectF::new(
@@ -263,22 +276,24 @@ pub fn compute_frame_layout(
         bar_bottom,
     );
 
-    // 搜索栏下方的极简模式选择胶囊条（5 枚等宽圆角胶囊，呼出即可点击切换）
+    // 搜索栏下方的轻薄磨砂单轨 + 5 枚模式页签区域（由纯白阻尼滑块标识激活项）
+    let mut mode_rail_rect = None;
     let mut mode_pill_rects = Vec::new();
     if capsule_height >= HEADER_TOTAL_HEIGHT - 8.0 && capsule_width >= 380.0 {
-        const MODE_TAB_COUNT: usize = 5;
-        let pill_w = 60.0f32;
-        let pill_h = 26.0f32;
-        let gap = 8.0f32;
-        let start_x = capsule.left + 20.0;
-        let pill_y = capsule.top + SEARCH_BAR_HEIGHT + 2.0;
+        let rail_w = MODE_RAIL_PAD * 2.0
+            + MODE_TAB_COUNT as f32 * MODE_PILL_WIDTH
+            + (MODE_TAB_COUNT - 1) as f32 * MODE_PILL_GAP;
+        let rail_h = MODE_PILL_HEIGHT + MODE_RAIL_PAD * 2.0;
+        let rail_x = capsule.left + 18.0;
+        let rail_y = capsule.top + SEARCH_BAR_HEIGHT;
+        mode_rail_rect = Some(RectF::from_xywh(rail_x, rail_y, rail_w, rail_h));
         mode_pill_rects.reserve(MODE_TAB_COUNT);
         for i in 0..MODE_TAB_COUNT {
             mode_pill_rects.push(RectF::from_xywh(
-                start_x + i as f32 * (pill_w + gap),
-                pill_y,
-                pill_w,
-                pill_h,
+                rail_x + mode_tab_rel_x(i),
+                rail_y + MODE_RAIL_PAD,
+                MODE_PILL_WIDTH,
+                MODE_PILL_HEIGHT,
             ));
         }
     }
@@ -319,6 +334,7 @@ pub fn compute_frame_layout(
         prefix_pill_rect,
         search_text_rect,
         settings_btn_rect,
+        mode_rail_rect,
         mode_pill_rects,
         divider_y,
         row_rects,
@@ -404,5 +420,25 @@ mod tests {
         assert!(!hit_test_capsule(rect, 24.0, 360.0, 120.0));
         // 矩形左上角最顶点在圆角弧外，不应命中
         assert!(!hit_test_capsule(rect, 24.0, 41.0, 15.0));
+    }
+
+    #[test]
+    fn prefix_badge_and_search_text_rect_should_never_overlap() {
+        let plain = compute_frame_layout(640.0, 92.0, 22.0, 0, false, None);
+        assert!(plain.prefix_pill_rect.is_none());
+        assert!(plain.search_text_rect.left >= plain.capsule.left + 48.0);
+        assert!(plain.mode_rail_rect.is_some());
+
+        for label in ["文件", "文件夹", "剪贴板"] {
+            let with_badge = compute_frame_layout(640.0, 92.0, 22.0, 0, false, Some(label));
+            let pill = with_badge.prefix_pill_rect.unwrap();
+            assert!(
+                with_badge.search_text_rect.left >= pill.right + 8.0,
+                "label={label}: text_left={} pill_right={}",
+                with_badge.search_text_rect.left,
+                pill.right
+            );
+            assert!(with_badge.search_text_rect.width() > 350.0);
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::core::router::{
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
     CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, HEADER_TOTAL_HEIGHT, MAX_VISIBLE_ROWS,
-    compute_target_capsule, compute_target_preview, compute_target_settings,
+    compute_target_capsule, compute_target_preview, compute_target_settings, mode_tab_rel_x,
 };
 use crate::ui::settings::{SettingsAction, SettingsSnapshot, SettingsState};
 use crate::ui::spring::IslandSprings;
@@ -93,6 +93,8 @@ pub struct IslandState {
     pub dnd_enabled: bool,
     /// 当前是否正处于全屏游戏/视频免打扰暂停状态
     pub fullscreen_suppressed: bool,
+    /// 全局空态动态语义占位符轮播索引
+    pub placeholder_index: usize,
 }
 
 impl Default for IslandState {
@@ -121,6 +123,34 @@ impl IslandState {
             settings_return_to_search: false,
             dnd_enabled: true,
             fullscreen_suppressed: false,
+            placeholder_index: 0,
+        }
+    }
+
+    /// 是否处于适合温和轮播空态占位符的可见空闲状态
+    pub fn should_cycle_placeholder(&self) -> bool {
+        self.is_visible()
+            && matches!(
+                self.mode,
+                IslandMode::ExpandedBar | IslandMode::ExpandedList
+            )
+            && self.search_mode == SearchMode::Global
+            && self.input.text().is_empty()
+            && !self.input.has_composition()
+    }
+
+    /// 推进全局空态占位符轮播索引，返回是否发生可见更新
+    pub fn advance_placeholder(&mut self) -> bool {
+        if !self.should_cycle_placeholder() {
+            return false;
+        }
+        self.placeholder_index = self.placeholder_index.wrapping_add(1);
+        true
+    }
+
+    fn sync_mode_slider_target(&mut self) {
+        if let Some(idx) = self.search_mode.mode_bar_index() {
+            self.springs.mode_slider_x.set_target(mode_tab_rel_x(idx));
         }
     }
 
@@ -177,8 +207,10 @@ impl IslandState {
         self.settings.recording_hotkey = None;
         self.settings_return_to_search = false;
         self.generation = self.generation.wrapping_add(1);
+        self.placeholder_index = 0;
         self.mode = IslandMode::ExpandedBar;
         self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
+        self.springs.snap_mode_slider(mode_tab_rel_x(0));
         self.springs.set_targets(
             CAPSULE_EXPANDED_WIDTH,
             HEADER_TOTAL_HEIGHT,
@@ -197,6 +229,7 @@ impl IslandState {
             self.mode = IslandMode::ExpandedBar;
         }
         self.search_mode = next_mode;
+        self.sync_mode_slider_target();
         self.selected_index = 0;
         self.scroll_offset = 0;
         self.selected_action = 0;
@@ -259,6 +292,7 @@ impl IslandState {
         self.selected_action = 0;
         self.pending_confirm = None;
         self.mode = IslandMode::ExpandedBar;
+        self.springs.snap_mode_slider(mode_tab_rel_x(0));
         if let Some(text) = prefill {
             self.input.insert_str(text);
         }
@@ -317,8 +351,9 @@ impl IslandState {
         if self.search_mode == SearchMode::Global
             && let Some((new_mode, rest)) = parse_prefix(self.input.text())
         {
-            self.search_mode = new_mode;
             let rest_owned = rest.to_string();
+            self.search_mode = new_mode;
+            self.sync_mode_slider_target();
             self.input.clear();
             self.input.insert_str(&rest_owned);
         }
@@ -343,6 +378,7 @@ impl IslandState {
         self.pending_confirm = None;
         if self.input.text().is_empty() && self.search_mode != SearchMode::Global {
             self.search_mode = SearchMode::Global;
+            self.sync_mode_slider_target();
             return self.on_query_changed();
         }
         if self.input.backspace() {
@@ -572,6 +608,7 @@ impl IslandState {
     fn apply_prefill(&mut self, text: &str) -> UiEffect {
         self.mode = IslandMode::ExpandedBar;
         self.search_mode = SearchMode::Global;
+        self.sync_mode_slider_target();
         self.input.clear();
         self.input.insert_str(text);
         self.on_query_changed()
@@ -636,6 +673,7 @@ impl IslandState {
                         let next_query = query.clone();
                         self.mode = IslandMode::ExpandedBar;
                         self.search_mode = next_mode;
+                        self.sync_mode_slider_target();
                         self.input.clear();
                         if !next_query.is_empty() {
                             self.input.insert_str(&next_query);
@@ -1012,5 +1050,33 @@ mod tests {
         assert_eq!(state.on_key_up(), UiEffect::Redraw);
         assert_eq!(state.selected_index, 11);
         assert_eq!(state.scroll_offset, 12 - MAX_VISIBLE_ROWS);
+    }
+
+    #[test]
+    fn prefix_equals_and_chevron_should_switch_mode_and_slider() {
+        let mut state = IslandState::new();
+        state.open();
+        assert!(state.should_cycle_placeholder());
+        assert!(state.advance_placeholder());
+        assert_eq!(state.placeholder_index, 1);
+
+        // 输入 `=128*4` 自动切入计算模式并将顶栏滑块指向 Calc（索引 1）
+        state.input.insert_str("=128*4");
+        let _ = state.on_query_changed();
+        assert_eq!(state.search_mode, SearchMode::Calc);
+        assert_eq!(state.input.text(), "128*4");
+        assert_eq!(state.springs.mode_slider_x.target, mode_tab_rel_x(1));
+        assert!(!state.should_cycle_placeholder());
+
+        // 清空并按 Backspace 退回全局搜索，再输入 `>` 切入指令模式（索引 3）
+        state.input.clear();
+        let _ = state.on_backspace();
+        assert_eq!(state.search_mode, SearchMode::Global);
+        assert_eq!(state.springs.mode_slider_x.target, mode_tab_rel_x(0));
+
+        state.input.insert_str(">");
+        let _ = state.on_query_changed();
+        assert_eq!(state.search_mode, SearchMode::Commands);
+        assert_eq!(state.springs.mode_slider_x.target, mode_tab_rel_x(3));
     }
 }

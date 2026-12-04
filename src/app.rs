@@ -113,6 +113,8 @@ const TIMER_TRANSLATE_DEBOUNCE: usize = 5;
 const TIMER_COUNTDOWN_TICK: usize = 6;
 /// 定时器 ID：启动 5 秒后执行一次自动更新静默检查（触发后立即销毁，静默期 0% CPU）
 const TIMER_AUTO_UPDATE_DELAY: usize = 7;
+/// 定时器 ID：全局空态动态语义占位符 4.5s 温和轮播（键入首字或隐藏即刻销毁，静默期 0% CPU）
+const TIMER_PLACEHOLDER_CYCLE: usize = 8;
 
 /// 自定义消息：Search Worker 异步检索完成
 const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
@@ -366,6 +368,7 @@ impl AppContext {
         }
 
         self.kill_timer(TIMER_IDLE_TRIM);
+        self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
         if target_dpi != self.dpi {
             self.dpi = target_dpi;
@@ -416,6 +419,7 @@ impl AppContext {
 
         self.start_anim_timer();
         self.set_timer(TIMER_CARET, 530);
+        self.sync_placeholder_timer();
     }
 
     fn sync_shared_config_views(&self, cfg: &AppConfig) {
@@ -483,6 +487,7 @@ impl AppContext {
         self.kill_timer(TIMER_TRANSLATE_DEBOUNCE);
         self.stop_anim_timer();
         self.kill_timer(TIMER_CARET);
+        self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
         hide_window(self.hwnd);
         self.sync_pill_idle_visibility();
         self.set_timer(TIMER_IDLE_TRIM, 3000);
@@ -516,6 +521,7 @@ impl AppContext {
 
     fn open_settings_panel(&mut self) {
         self.kill_timer(TIMER_IDLE_TRIM);
+        self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
         let target_dpi = position_main_on_cursor_monitor(self.hwnd);
         if target_dpi != self.dpi {
             self.dpi = target_dpi;
@@ -604,7 +610,10 @@ impl AppContext {
             UiEffect::None => {}
             UiEffect::Redraw => {
                 self.caret_visible = true;
-                self.start_anim_timer();
+                self.sync_placeholder_timer();
+                if self.state.springs.is_animating() {
+                    self.start_anim_timer();
+                }
                 self.render_now();
             }
             UiEffect::DispatchSearch {
@@ -617,6 +626,7 @@ impl AppContext {
                     .latest_search_gen
                     .store(generation, Ordering::Release);
                 self.caret_visible = true;
+                self.sync_placeholder_timer();
                 self.start_anim_timer();
                 self.render_now();
 
@@ -2262,6 +2272,14 @@ impl AppContext {
         }
     }
 
+    fn sync_placeholder_timer(&self) {
+        if self.state.should_cycle_placeholder() {
+            self.set_timer(TIMER_PLACEHOLDER_CYCLE, 4500);
+        } else {
+            self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
+        }
+    }
+
     fn set_timer(&self, id: usize, elapse_ms: u32) {
         // SAFETY: hwnd 有效且在 UI 主线程操作定时器。
         unsafe {
@@ -2864,6 +2882,13 @@ unsafe extern "system" fn main_wnd_proc(
                     ctx.kill_timer(TIMER_AUTO_UPDATE_DELAY);
                     if ctx.config_store.get().auto_update {
                         ctx.dispatch_update_check(false);
+                    }
+                }
+                TIMER_PLACEHOLDER_CYCLE => {
+                    if ctx.state.advance_placeholder() {
+                        ctx.render_now();
+                    } else {
+                        ctx.kill_timer(TIMER_PLACEHOLDER_CYCLE);
                     }
                 }
                 _ => {}

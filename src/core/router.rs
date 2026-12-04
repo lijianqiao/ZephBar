@@ -49,6 +49,14 @@ pub const MODE_BAR_TABS: &[(SearchMode, &str)] = &[
     (SearchMode::QuickNote, "速记"),
 ];
 
+/// 全局空态温和轮播的语义占位提示（输入首字或 `/` 时立即消失，零常驻文字噪点）
+pub const GLOBAL_PLACEHOLDER_HINTS: &[&str] = &[
+    "搜索应用或文件，或输入 / 指令、=128*4、fy 翻译",
+    "试试计算：=128*4 · 1024 mb to gb · 72 usd to cny",
+    "试试翻译：fy 效率 · Ctrl+V 粘贴截图识图翻译",
+    "试试精搜：doc: dm:last7days · <*.rs | *.toml> !target",
+];
+
 impl SearchMode {
     /// 仅对未出现在 5 枚顶部模式条中的子模式展示输入框内联前缀胶囊，避免视觉重复
     pub const fn inline_badge_label(self) -> Option<&'static str> {
@@ -60,17 +68,17 @@ impl SearchMode {
         }
     }
 
-    /// 各模式对应的极简输入框占位符
-    pub const fn placeholder(self) -> &'static str {
+    /// 各模式对应的极简动态语义占位符（Global 模式按 `step` 轮播核心语法示例）
+    pub const fn placeholder_at(self, step: usize) -> &'static str {
         match self {
-            Self::Global => "闪念...",
-            Self::Files => "搜索文件...",
+            Self::Global => GLOBAL_PLACEHOLDER_HINTS[step % GLOBAL_PLACEHOLDER_HINTS.len()],
+            Self::Files => "搜索文件，如 report_*.pdf 或 doc: dm:today",
             Self::Dirs => "搜索文件夹...",
-            Self::Calc => "1 + 1 =",
-            Self::Translate => "中英互译...",
-            Self::Commands => "执行指令或脚本...",
+            Self::Calc => "128 * 4 · 1024 mb to gb · 0xff + 1",
+            Self::Translate => "输入中英文，或 Ctrl+V 粘贴截图翻译",
+            Self::Commands => "运行内置指令或自定义脚本...",
             Self::Clipboard => "搜索剪贴板历史...",
-            Self::QuickNote => "输入速记，回车保存...",
+            Self::QuickNote => "输入闪念速记，回车写入 Inbox",
         }
     }
 
@@ -221,8 +229,15 @@ pub struct SearchItem {
     pub sub_actions: Vec<SubActionItem>,
 }
 
-/// 尝试将输入开头识别为已注册前缀指令（例如 `"f 报告"` → `(Files, "报告")`）
+/// 尝试将输入开头识别为已注册前缀指令（例如 `"=128*4"` → `(Calc, "128*4")`，`"f 报告"` → `(Files, "报告")`）
 pub fn parse_prefix(raw: &str) -> Option<(SearchMode, &str)> {
+    // 仅当 `=` 或 `>` 位于输入最开头时触发对应模式，绝不误伤中间位置的比较符（如 `size:>10mb`、`a=b`）
+    if let Some(rest) = raw.strip_prefix('=') {
+        return Some((SearchMode::Calc, rest.trim_start()));
+    }
+    if let Some(rest) = raw.strip_prefix('>') {
+        return Some((SearchMode::Commands, rest.trim_start()));
+    }
     let lower = raw.to_ascii_lowercase();
     let prefixes: &[(&str, SearchMode)] = &[
         ("f ", SearchMode::Files),
@@ -230,7 +245,6 @@ pub fn parse_prefix(raw: &str) -> Option<(SearchMode, &str)> {
         ("calc ", SearchMode::Calc),
         ("tr ", SearchMode::Translate),
         ("fy ", SearchMode::Translate),
-        ("> ", SearchMode::Commands),
         ("cmd ", SearchMode::Commands),
         ("cc ", SearchMode::Clipboard),
         ("n ", SearchMode::QuickNote),

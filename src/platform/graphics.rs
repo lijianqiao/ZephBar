@@ -198,16 +198,13 @@ struct CachedBrushes {
     selection_shadow: ID2D1SolidColorBrush,
     #[allow(dead_code)]
     hover_fill: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
     rail_bg: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
     rail_border: ID2D1SolidColorBrush,
     text_selection_bg: ID2D1SolidColorBrush,
     ime_underline: ID2D1SolidColorBrush,
     pill_active_bg: ID2D1SolidColorBrush,
     pill_active_border: ID2D1SolidColorBrush,
     pill_idle_bg: ID2D1SolidColorBrush,
-    pill_idle_border: ID2D1SolidColorBrush,
     badge_default_bg: ID2D1SolidColorBrush,
     #[allow(dead_code)]
     keycap_bg: ID2D1SolidColorBrush,
@@ -262,7 +259,6 @@ impl CachedBrushes {
                     ColorRgba::from_rgb8(26, 108, 245, 0.28),
                 )?,
                 pill_idle_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))?,
-                pill_idle_border: create_solid_brush(&dc, ColorRgba::from_rgb8(15, 23, 42, 0.06))?,
                 badge_default_bg: create_solid_brush(&dc, theme.accent_soft_bg)?,
                 keycap_bg: create_solid_brush(&dc, theme.keycap_bg)?,
                 keycap_border: create_solid_brush(&dc, theme.keycap_border)?,
@@ -713,7 +709,7 @@ impl LiquidGlassRenderer {
         // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且所有 D2D/DirectWrite 接口在同一 UI STA 线程访问。
         unsafe {
             // 左侧极简 1.6px 放大镜图标（纯矢量绘制，无位图锯齿）
-            let icon_cx = layout.capsule.left + 32.0;
+            let icon_cx = layout.capsule.left + 28.0;
             let icon_cy = bar.top + bar.height() * 0.5 - 1.0;
             dc.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -791,15 +787,15 @@ impl LiquidGlassRenderer {
                 }
             }
 
-            // 若已进入前缀胶囊模式，在放大镜右侧渲染轻量圆角胶囊
+            // 若已进入前缀胶囊模式，在放大镜右侧渲染紧凑圆角前缀徽章
             if let (Some(pill_rect), Some(label)) = (layout.prefix_pill_rect, state.prefix_label())
             {
                 dc.FillRoundedRectangle(
-                    &to_rounded_rect(pill_rect, 9.0),
+                    &to_rounded_rect(pill_rect, 8.0),
                     &self.brushes.pill_active_bg,
                 );
                 dc.DrawRoundedRectangle(
-                    &to_rounded_rect(pill_rect, 9.0),
+                    &to_rounded_rect(pill_rect, 8.0),
                     &self.brushes.pill_active_border,
                     0.8,
                     None,
@@ -814,15 +810,19 @@ impl LiquidGlassRenderer {
                 )?;
             }
 
-            let text_left = bar.left + 30.0;
+            // 直接复用 layout.search_text_rect.left 作为文本、光标与 IMM32 的唯一坐标真源
+            let text_left = bar.left;
             let text_width = (bar.right - text_left).max(16.0);
             let text_height = bar.height();
 
             let snap = state.input.display_snapshot();
             if snap.text.is_empty() {
-                // 空态按当前模式展示极简占位符，不堆砌标语
-                let placeholder_w: Vec<u16> =
-                    state.search_mode.placeholder().encode_utf16().collect();
+                // 空态按当前模式与轮播索引展示单行语义占位提示，不堆砌多余说明
+                let placeholder_w: Vec<u16> = state
+                    .search_mode
+                    .placeholder_at(state.placeholder_index)
+                    .encode_utf16()
+                    .collect();
                 let text_layout: IDWriteTextLayout = self.dwrite_factory.CreateTextLayout(
                     &placeholder_w,
                     &self.fmt_search,
@@ -946,54 +946,71 @@ impl LiquidGlassRenderer {
         }
     }
 
-    /// 绘制搜索框下方的极简模式选择胶囊条（搜索 · 计算 · 翻译 · 指令 · 速记）
+    /// 绘制搜索框下方的轻薄磨砂单轨与纯白阻尼滑块（搜索 · 计算 · 翻译 · 指令 · 速记）
     unsafe fn draw_mode_bar(
         &self,
         dc: &ID2D1DeviceContext,
         layout: &IslandLayout,
         state: &IslandState,
     ) -> ZephResult<()> {
-        if layout.mode_pill_rects.is_empty() {
+        let Some(rail_rect) = layout.mode_rail_rect else {
+            return Ok(());
+        };
+        if layout.mode_pill_rects.is_empty() || rail_rect.bottom > layout.capsule.bottom - 2.0 {
             return Ok(());
         }
 
         let active_idx = state.search_mode.mode_bar_index();
         // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
+            // 1. 单一轻薄磨砂底轨（收敛 5 枚割裂边框，保持呼吸留白）
+            let rail_rr = to_rounded_rect(rail_rect, 10.0);
+            dc.FillRoundedRectangle(&rail_rr, &self.brushes.rail_bg);
+            dc.DrawRoundedRectangle(&rail_rr, &self.brushes.rail_border, 0.8, None);
+
+            // 2. 纯白阻尼滑动高亮滑块（由 mode_slider_x 弹簧驱动横向丝滑位移）
+            if active_idx.is_some() {
+                let slider_rect = RectF::from_xywh(
+                    rail_rect.left + state.springs.mode_slider_x.value,
+                    rail_rect.top + crate::ui::layout::MODE_RAIL_PAD,
+                    crate::ui::layout::MODE_PILL_WIDTH,
+                    crate::ui::layout::MODE_PILL_HEIGHT,
+                );
+                let sh_rect = RectF::new(
+                    slider_rect.left,
+                    slider_rect.top + 1.5,
+                    slider_rect.right,
+                    slider_rect.bottom + 1.5,
+                );
+                dc.FillRoundedRectangle(
+                    &to_rounded_rect(sh_rect, 7.5),
+                    &self.brushes.selection_shadow,
+                );
+                let slider_rr = to_rounded_rect(slider_rect, 7.5);
+                dc.FillRoundedRectangle(&slider_rr, &self.brushes.selection_fill);
+                dc.DrawRoundedRectangle(&slider_rr, &self.brushes.selection_border, 0.9, None);
+            }
+
+            // 3. 居中渲染 5 个模式名（激活项纯黑微强调，非激活项柔和次要色）
             for (idx, (pill_rect, &(_, label))) in layout
                 .mode_pill_rects
                 .iter()
                 .zip(MODE_BAR_TABS.iter())
                 .enumerate()
             {
-                if pill_rect.bottom > layout.capsule.bottom - 2.0 {
-                    break;
-                }
-                let is_active = active_idx == Some(idx);
-                let rr = to_rounded_rect(*pill_rect, 10.0);
-                if is_active {
-                    dc.FillRoundedRectangle(&rr, &self.brushes.pill_active_bg);
-                    dc.DrawRoundedRectangle(&rr, &self.brushes.pill_active_border, 0.8, None);
-                    draw_single_line(
-                        &self.dwrite_factory,
-                        dc,
-                        label,
-                        &self.fmt_action,
-                        &self.brushes.caret,
-                        *pill_rect,
-                    )?;
+                let brush = if active_idx == Some(idx) {
+                    &self.brushes.text_primary
                 } else {
-                    dc.FillRoundedRectangle(&rr, &self.brushes.pill_idle_bg);
-                    dc.DrawRoundedRectangle(&rr, &self.brushes.pill_idle_border, 0.6, None);
-                    draw_single_line(
-                        &self.dwrite_factory,
-                        dc,
-                        label,
-                        &self.fmt_action,
-                        &self.brushes.text_secondary,
-                        *pill_rect,
-                    )?;
-                }
+                    &self.brushes.text_secondary
+                };
+                draw_single_line(
+                    &self.dwrite_factory,
+                    dc,
+                    label,
+                    &self.fmt_action,
+                    brush,
+                    *pill_rect,
+                )?;
             }
         }
 
