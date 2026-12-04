@@ -351,12 +351,12 @@ const HANZI_INITIAL_MAP: &[(char, char)] = &[
     ('默', 'm'),
 ];
 
-/// 查询单个汉字的拼音首字母（非汉字原样转小写返回 ASCII 字母数字，其余忽略）
+/// 查询单个汉字的拼音首字母（优先高频特化精表，未命中自动回落 GB2312 3,755 一级常用字全拼表）
 pub fn hanzi_initial(ch: char) -> Option<char> {
     if let Ok(idx) = HANZI_INITIAL_MAP.binary_search_by_key(&ch, |&(k, _)| k) {
         return Some(HANZI_INITIAL_MAP[idx].1);
     }
-    None
+    crate::core::pinyin_data::hanzi_full_pinyin(ch).and_then(|py| py.chars().next())
 }
 
 /// 提取候选词的首字母缩写串：

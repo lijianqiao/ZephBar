@@ -13,6 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Globalization::WideCharToMultiByte;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, GetIpAddrTable, MIB_IPADDRTABLE,
@@ -163,6 +164,26 @@ pub fn fill_os_random(buf: &mut [u8]) -> ZephResult<()> {
     } else {
         Err(ZephError::Init("获取系统安全随机数失败".to_string()))
     }
+}
+
+/// 将单个汉字转换为 GB2312 / CP936 双字节码位（仅返回一级常用汉字区 `0xB0A1..=0xD7F9`）
+#[inline]
+pub fn char_to_gb2312_level1_code(ch: char) -> Option<u16> {
+    let cp = ch as u32;
+    if !(0x4E00..=0x9FFF).contains(&cp) {
+        return None;
+    }
+    let wide = [cp as u16];
+    let mut out = [0u8; 4];
+    // SAFETY: wide 为栈上 1 个 BMP UTF-16 码元，out 为有效 4 字节可写缓冲区，CP936 为系统内置简体中文代码页。
+    let n = unsafe { WideCharToMultiByte(936, 0, &wide, Some(&mut out), None, None) };
+    if n == 2 {
+        let code = u16::from_be_bytes([out[0], out[1]]);
+        if (0xB0A1..=0xD7F9).contains(&code) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// 枚举本机全部非回环 IPv4 地址（零外部网络请求，毫秒级返回）

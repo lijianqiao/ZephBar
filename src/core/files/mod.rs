@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use crate::core::files::everything::EverythingBackend;
 use crate::core::files::local_walk::LocalWalkBackend;
 use crate::core::files::usn_client::UsnServiceBackend;
+use crate::core::query::parse_query;
 
 /// 文件检索过滤条件
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,44 +102,67 @@ impl TieredFileSearch {
         self.local.backend_name()
     }
 
-    /// 按 1 → 2 → 3 优先级可中断检索全盘文件（输入变化时立刻中止本地百万级扫描）
-    pub fn search_cancellable(
+    /// 按 1 → 2 → 3 优先级可中断检索全盘文件，自动识别结构化查询语法并按需执行成本重排 AST
+    pub fn search_compiled_cancellable(
         &self,
         query: &str,
         filter: FileFilter,
         limit: usize,
+        now_ts: i64,
+        tz_offset_secs: i64,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<FileMatch> {
-        if query.trim().is_empty() || limit == 0 || is_cancelled() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 || is_cancelled() {
             return Vec::new();
         }
+        let Some(compiled) = parse_query(trimmed, now_ts, tz_offset_secs) else {
+            return Vec::new();
+        };
 
-        if let Ok(guard) = self.usn_backend.read()
-            && let Some(usn) = guard.as_ref()
-            && usn.is_available()
-        {
+        // 1. 纯简单词查询走原三层最优通道（USN → Everything → Local SIMD 10ms 快路径）
+        if compiled.plain_fast_term.is_some() {
+            if let Ok(guard) = self.usn_backend.read()
+                && let Some(usn) = guard.as_ref()
+                && usn.is_available()
+            {
+                if is_cancelled() {
+                    return Vec::new();
+                }
+                let hits = usn.search(trimmed, filter, limit);
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+
             if is_cancelled() {
                 return Vec::new();
             }
-            let hits = usn.search(query, filter, limit);
-            if !hits.is_empty() {
-                return hits;
+
+            if self.everything.is_available() {
+                let hits = self.everything.search(trimmed, filter, limit);
+                if !hits.is_empty() || self.everything.is_available() {
+                    return hits;
+                }
             }
+
+            return self
+                .local
+                .search_cancellable(trimmed, filter, limit, is_cancelled);
         }
 
-        if is_cancelled() {
-            return Vec::new();
-        }
-
-        if self.everything.is_available() {
-            let hits = self.everything.search(query, filter, limit);
-            // 若 Everything 返回结果，或仍在正常可用态未因权限降级，则直接采用
+        // 2. 结构化高级查询：Everything 可用且不含 `pinyin:` 时将宏转译透传，否则走本地 v2 AST 成本重排引擎
+        if !compiled.uses_pinyin
+            && self.everything.is_available()
+            && let Some(ev_query) = compiled.to_everything_query()
+        {
+            let hits = self.everything.search(&ev_query, filter, limit);
             if !hits.is_empty() || self.everything.is_available() {
                 return hits;
             }
         }
 
         self.local
-            .search_cancellable(query, filter, limit, is_cancelled)
+            .search_compiled(&compiled, filter, limit, is_cancelled)
     }
 }

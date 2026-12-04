@@ -33,17 +33,31 @@ use crate::core::files::compact_index::{
     IndexBuilder, MappedFileIndex, NO_PARENT, find_bytes_ascii_ci,
 };
 use crate::core::files::{FileFilter, FileMatch, FileSearchBackend};
+use crate::core::query::{
+    CompiledQuery, ContentScanBudget, EvalContext, FileMetaView, evaluate_query,
+};
 
 const DRIVE_FIXED: u32 = 3;
 const DELTA_REBUILD_THRESHOLD: usize = 2000;
 
-type WalkedNode = (u32, String, bool, u32);
+/// `(local_parent, name, is_dir, mtime_sec, ctime_sec, file_size)`
+type WalkedNode = (u32, String, bool, u32, u32, u64);
+
+#[derive(Debug, Clone)]
+struct DeltaEntry {
+    name: String,
+    full_path: String,
+    is_dir: bool,
+    mtime_sec: u32,
+    ctime_sec: u32,
+    file_size: u64,
+}
 
 /// 内存轻量增量变更表（合并于只读 mmap 主索引之上）
 #[derive(Debug, Default)]
 struct DeltaIndex {
-    /// full_path (lowercase key) -> (display_name, original_full_path, is_dir, mtime_sec)
-    added: HashMap<String, (String, String, bool, u32)>,
+    /// full_path (lowercase key) -> DeltaEntry
+    added: HashMap<String, DeltaEntry>,
     removed_lower: HashSet<String>,
 }
 
@@ -144,7 +158,7 @@ impl LocalWalkBackend {
         for (drive_root, nodes) in per_drive {
             // 挂入该盘符局部节点（第 0 项为盘符根）
             let mut id_map = Vec::with_capacity(nodes.len());
-            for (local_parent, name, is_dir, mtime) in nodes {
+            for (local_parent, name, is_dir, mtime, ctime, file_size) in nodes {
                 let global_parent = if local_parent == NO_PARENT {
                     NO_PARENT
                 } else {
@@ -153,7 +167,8 @@ impl LocalWalkBackend {
                         .copied()
                         .unwrap_or(NO_PARENT)
                 };
-                let global_id = builder.push_node(global_parent, &name, is_dir, mtime);
+                let global_id =
+                    builder.push_node_full(global_parent, &name, is_dir, mtime, ctime, file_size);
                 id_map.push(global_id);
             }
             let _ = drive_root;
@@ -222,18 +237,89 @@ impl LocalWalkBackend {
             if !d_guard.removed_lower.is_empty() {
                 results.retain(|m| !d_guard.removed_lower.contains(&m.full_path.to_lowercase()));
             }
-            for (name, full_path, is_dir, mtime_sec) in d_guard.added.values() {
+            for entry in d_guard.added.values() {
                 match filter {
-                    FileFilter::FilesOnly if *is_dir => continue,
-                    FileFilter::DirsOnly if !*is_dir => continue,
+                    FileFilter::FilesOnly if entry.is_dir => continue,
+                    FileFilter::DirsOnly if !entry.is_dir => continue,
                     _ => {}
                 }
-                if find_bytes_ascii_ci(name.as_bytes(), q_bytes).is_some() {
+                if find_bytes_ascii_ci(entry.name.as_bytes(), q_bytes).is_some() {
                     results.push(FileMatch {
-                        name: name.clone(),
-                        full_path: full_path.clone(),
-                        is_dir: *is_dir,
-                        mtime_sec: *mtime_sec,
+                        name: entry.name.clone(),
+                        full_path: entry.full_path.clone(),
+                        is_dir: entry.is_dir,
+                        mtime_sec: entry.mtime_sec,
+                    });
+                }
+            }
+        }
+
+        results.truncate(limit);
+        results
+    }
+
+    /// 执行结构化编译查询（纯普通词自动走 SIMD 快路径，复杂 AST 走 v2 元数据成本重排扫描 + Delta 增量合并）
+    pub fn search_compiled(
+        &self,
+        compiled: &CompiledQuery,
+        filter: FileFilter,
+        limit: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<FileMatch> {
+        if let Some(plain) = &compiled.plain_fast_term {
+            return self.search_cancellable(plain, filter, limit, is_cancelled);
+        }
+        if limit == 0 || is_cancelled() {
+            return Vec::new();
+        }
+
+        let mut results = if let Ok(guard) = self.mapped.read()
+            && let Some(idx) = guard.as_ref()
+        {
+            idx.search_compiled(compiled, filter, limit.saturating_add(16), is_cancelled)
+        } else {
+            Vec::new()
+        };
+
+        if is_cancelled() {
+            return Vec::new();
+        }
+
+        if let Ok(d_guard) = self.delta.read() {
+            if !d_guard.removed_lower.is_empty() {
+                results.retain(|m| !d_guard.removed_lower.contains(&m.full_path.to_lowercase()));
+            }
+            let budget = ContentScanBudget::new();
+            let eval_ctx = EvalContext {
+                is_cancelled,
+                content_budget: &budget,
+            };
+            for entry in d_guard.added.values() {
+                if is_cancelled() {
+                    return Vec::new();
+                }
+                match filter {
+                    FileFilter::FilesOnly if entry.is_dir => continue,
+                    FileFilter::DirsOnly if !entry.is_dir => continue,
+                    _ => {}
+                }
+                let meta = FileMetaView {
+                    name: &entry.name,
+                    is_dir: entry.is_dir,
+                    mtime_sec: entry.mtime_sec,
+                    ctime_sec: entry.ctime_sec,
+                    file_size: entry.file_size,
+                };
+                if evaluate_query(&compiled.expr, meta, &eval_ctx, || {
+                    Some(entry.full_path.clone())
+                })
+                .matched
+                {
+                    results.push(FileMatch {
+                        name: entry.name.clone(),
+                        full_path: entry.full_path.clone(),
+                        is_dir: entry.is_dir,
+                        mtime_sec: entry.mtime_sec,
                     });
                 }
             }
@@ -366,11 +452,40 @@ fn watch_drive_loop(backend: Arc<LocalWalkBackend>, drive_root: &str) {
                             delta.removed_lower.insert(lower_full);
                         }
                         FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME | FILE_ACTION_MODIFIED => {
-                            let is_dir = Path::new(&full_path).is_dir();
+                            let md = std::fs::metadata(&full_path).ok();
+                            let is_dir = md
+                                .as_ref()
+                                .map(|m| m.is_dir())
+                                .unwrap_or_else(|| Path::new(&full_path).is_dir());
+                            let mtime_sec = md
+                                .as_ref()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                                .unwrap_or(0);
+                            let ctime_sec = md
+                                .as_ref()
+                                .and_then(|m| m.created().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                                .unwrap_or(mtime_sec);
+                            let file_size = if is_dir {
+                                0
+                            } else {
+                                md.as_ref().map(|m| m.len()).unwrap_or(0)
+                            };
                             delta.removed_lower.remove(&lower_full);
-                            delta
-                                .added
-                                .insert(lower_full, (file_name, full_path, is_dir, 0));
+                            delta.added.insert(
+                                lower_full,
+                                DeltaEntry {
+                                    name: file_name,
+                                    full_path,
+                                    is_dir,
+                                    mtime_sec,
+                                    ctime_sec,
+                                    file_size,
+                                },
+                            );
                         }
                         _ => {}
                     }
@@ -396,7 +511,7 @@ fn watch_drive_loop(backend: Arc<LocalWalkBackend>, drive_root: &str) {
 fn walk_drive(drive_root: &str, excludes: &HashSet<String>) -> Vec<WalkedNode> {
     let mut nodes = Vec::with_capacity(65_536);
     let root_clean = drive_root.trim_end_matches('\\');
-    nodes.push((NO_PARENT, root_clean.to_string(), true, 0));
+    nodes.push((NO_PARENT, root_clean.to_string(), true, 0, 0, 0));
 
     let mut stack: Vec<(u32, String)> = vec![(0, root_clean.to_string())];
     let mut find_data = WIN32_FIND_DATAW::default();
@@ -435,8 +550,24 @@ fn walk_drive(drive_root: &str, excludes: &HashSet<String>) -> Vec<WalkedNode> {
                         find_data.ftLastWriteTime.dwLowDateTime,
                         find_data.ftLastWriteTime.dwHighDateTime,
                     );
+                    let ctime_sec = filetime_to_unix_u32(
+                        find_data.ftCreationTime.dwLowDateTime,
+                        find_data.ftCreationTime.dwHighDateTime,
+                    );
+                    let file_size = if is_dir {
+                        0
+                    } else {
+                        ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64)
+                    };
                     let id = nodes.len() as u32;
-                    nodes.push((parent_id, name.clone(), is_dir, mtime_sec));
+                    nodes.push((
+                        parent_id,
+                        name.clone(),
+                        is_dir,
+                        mtime_sec,
+                        ctime_sec,
+                        file_size,
+                    ));
                     if is_dir {
                         stack.push((id, format!("{dir_path}\\{name}")));
                     }

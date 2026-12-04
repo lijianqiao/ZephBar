@@ -12,6 +12,8 @@ pub mod converter;
 pub mod devtools;
 pub mod files;
 pub mod fuzzy;
+pub mod pinyin_data;
+pub mod query;
 pub mod quick_note;
 pub mod router;
 pub mod scripts;

@@ -19,6 +19,7 @@ use crate::core::converter::{ConvertTarget, suggest_conversions};
 use crate::core::devtools::evaluate_timestamp_query;
 use crate::core::files::{FileFilter, TieredFileSearch};
 use crate::core::fuzzy::{PreparedQuery, fuzzy_match_precomputed, fuzzy_match_score};
+use crate::core::query::has_structured_syntax;
 use crate::core::quick_note::QuickNoteEntry;
 use crate::core::scripts::{ScriptEntry, ScriptMode};
 use crate::core::translate::OfflineDictionary;
@@ -403,8 +404,11 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
         }
     }
 
-    // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶，且跳过全盘文件扫描做到 0ms 瞬出）
-    if let Some(calc_out) = evaluate_query(trimmed, ctx.rem_base_px, ctx.rates) {
+    // 1. 数学表达式与单位/进制/汇率换算（命中即高优置顶，结构化文件查询如 `dm:2026-11-01` 跳过计算器防误触）
+    let is_structured_file_q = has_structured_syntax(trimmed);
+    if !is_structured_file_q
+        && let Some(calc_out) = evaluate_query(trimmed, ctx.rem_base_px, ctx.rates)
+    {
         has_calc_hit = true;
         results.push(SearchItem {
             id: "calc:result".to_string(),
@@ -513,10 +517,10 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
     results.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
     results.truncate(ctx.limit);
 
-    // 命中纯数学/换算时不触发全盘文件扫描；其他全局查询在 >= 2 字符或包含 '.' 时进入阶段 2
+    // 命中纯数学/换算时不触发全盘文件扫描；结构化文件查询或 >= 2 字符/包含 '.' 时进入阶段 2
     let need_file_supplement = !has_calc_hit
         && ctx.files.is_some()
-        && (trimmed.chars().count() >= 2 || trimmed.contains('.'));
+        && (is_structured_file_q || trimmed.chars().count() >= 2 || trimmed.contains('.'));
 
     FastSearchResult {
         items: results,
@@ -550,6 +554,8 @@ pub fn supplement_file_results(
         filter,
         ctx.frecency,
         file_limit,
+        ctx.now_ts,
+        ctx.tz_offset_secs,
         is_cancelled,
     );
     if is_cancelled() {
@@ -984,19 +990,22 @@ fn append_script_items(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_file_items_cancellable(
     files: Option<&Arc<TieredFileSearch>>,
     query: &str,
     filter: FileFilter,
     frecency: &HashMap<String, i32>,
     limit: usize,
+    now_ts: i64,
+    tz_offset_secs: i64,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<SearchItem> {
     let Some(engine) = files else {
         return Vec::new();
     };
     engine
-        .search_cancellable(query, filter, limit, is_cancelled)
+        .search_compiled_cancellable(query, filter, limit, now_ts, tz_offset_secs, is_cancelled)
         .into_iter()
         .enumerate()
         .map(|(rank, m)| {

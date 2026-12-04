@@ -22,12 +22,16 @@ use memchr::memmem;
 use memmap2::Mmap;
 
 use crate::core::files::{FileFilter, FileMatch};
+use crate::core::query::{
+    CompiledQuery, ContentScanBudget, EvalContext, FileMetaView, evaluate_query,
+};
 use crate::error::{ZephError, ZephResult};
 
 const MAGIC: &[u8; 4] = b"ZIDX";
-const FORMAT_VERSION: u16 = 1;
+/// v2 紧凑节点扩展为 28 字节：新增 `ctime_sec: u32` 与 `file_size: u64`，支持纯内存 `dm:/dc:/size:/empty:` 过滤
+const FORMAT_VERSION: u16 = 2;
 const HEADER_SIZE: usize = 64;
-const ENTRY_SIZE: usize = 16;
+const ENTRY_SIZE: usize = 28;
 const PARALLEL_SCAN_THRESHOLD: usize = 250_000;
 pub const NO_PARENT: u32 = u32::MAX;
 
@@ -45,6 +49,8 @@ struct RawNode {
     name_len: u16,
     flags: u16,
     mtime_sec: u32,
+    ctime_sec: u32,
+    file_size: u64,
 }
 
 impl IndexBuilder {
@@ -52,8 +58,16 @@ impl IndexBuilder {
         Self::default()
     }
 
-    /// 添加一个文件或目录节点，返回分配的节点 ID
-    pub fn push_node(&mut self, parent_id: u32, name: &str, is_dir: bool, mtime_sec: u32) -> u32 {
+    /// 添加文件/目录节点并记录完整元数据（修改时间、创建时间、字节体积）
+    pub fn push_node_full(
+        &mut self,
+        parent_id: u32,
+        name: &str,
+        is_dir: bool,
+        mtime_sec: u32,
+        ctime_sec: u32,
+        file_size: u64,
+    ) -> u32 {
         let name_bytes = name.as_bytes();
         let clipped_len = name_bytes.len().min(u16::MAX as usize);
         let name_offset = self.string_pool.len() as u32;
@@ -67,8 +81,16 @@ impl IndexBuilder {
             name_len: clipped_len as u16,
             flags: u16::from(is_dir),
             mtime_sec,
+            ctime_sec,
+            file_size,
         });
         id
+    }
+
+    /// 便捷节点写入（供仅关心文件名的单元测试复用）
+    #[cfg(test)]
+    pub fn push_node(&mut self, parent_id: u32, name: &str, is_dir: bool, mtime_sec: u32) -> u32 {
+        self.push_node_full(parent_id, name, is_dir, mtime_sec, mtime_sec, 0)
     }
 
     /// 原子写出 `file_index.zidx`（流式查表 CRC32 + `BufWriter` 写 `.tmp`，再原子重命名替换，零额外整包内存副本）
@@ -128,6 +150,8 @@ fn encode_raw_node(node: RawNode) -> [u8; ENTRY_SIZE] {
     buf[8..10].copy_from_slice(&node.name_len.to_le_bytes());
     buf[10..12].copy_from_slice(&node.flags.to_le_bytes());
     buf[12..16].copy_from_slice(&node.mtime_sec.to_le_bytes());
+    buf[16..20].copy_from_slice(&node.ctime_sec.to_le_bytes());
+    buf[20..28].copy_from_slice(&node.file_size.to_le_bytes());
     buf
 }
 
@@ -358,6 +382,145 @@ impl MappedFileIndex {
         heap
     }
 
+    /// 执行已解析并完成成本重排的结构化查询（纯普通词自动直走 SIMD 快路径，复杂 AST 走 4 核分块求值）
+    pub fn search_compiled(
+        &self,
+        compiled: &CompiledQuery,
+        filter: FileFilter,
+        limit: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<FileMatch> {
+        if let Some(plain) = &compiled.plain_fast_term {
+            return self.search_cancellable(plain, filter, limit, is_cancelled);
+        }
+        if limit == 0 || is_cancelled() {
+            return Vec::new();
+        }
+
+        let scan_cap = limit.saturating_mul(4).max(40);
+        let budget = ContentScanBudget::new();
+        let eval_ctx = EvalContext {
+            is_cancelled,
+            content_budget: &budget,
+        };
+
+        let mut merged_heap: BinaryHeap<Reverse<(i32, u32, usize)>> =
+            if self.node_count > PARALLEL_SCAN_THRESHOLD && !compiled.has_content {
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 4);
+                let chunk_size = self.node_count.div_ceil(workers);
+                let partial_heaps: Vec<BinaryHeap<Reverse<(i32, u32, usize)>>> =
+                    thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for worker in 0..workers {
+                            let start = worker * chunk_size;
+                            if start >= self.node_count {
+                                break;
+                            }
+                            let end = (start + chunk_size).min(self.node_count);
+                            let expr_ref = &compiled.expr;
+                            let ctx_ref = &eval_ctx;
+                            handles.push(scope.spawn(move || {
+                                self.scan_range_ast(start..end, expr_ref, filter, scan_cap, ctx_ref)
+                            }));
+                        }
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+
+                if is_cancelled() {
+                    return Vec::new();
+                }
+
+                let mut combined = BinaryHeap::with_capacity(scan_cap + 1);
+                for heap in partial_heaps {
+                    for Reverse(item) in heap {
+                        push_top_k(&mut combined, scan_cap, item);
+                    }
+                }
+                combined
+            } else {
+                self.scan_range_ast(
+                    0..self.node_count,
+                    &compiled.expr,
+                    filter,
+                    scan_cap,
+                    &eval_ctx,
+                )
+            };
+
+        if is_cancelled() {
+            return Vec::new();
+        }
+
+        let mut hits: Vec<(i32, u32, usize)> = Vec::with_capacity(merged_heap.len());
+        while let Some(Reverse(item)) = merged_heap.pop() {
+            hits.push(item);
+        }
+        hits.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        hits.truncate(limit);
+
+        hits.into_iter()
+            .filter_map(|(_, mtime_sec, idx)| {
+                let entry = self.read_node(idx);
+                let name = self.read_name(entry)?.to_string();
+                let full_path = self.reconstruct_path(idx)?;
+                Some(FileMatch {
+                    name,
+                    full_path,
+                    is_dir: (entry.flags & 1) != 0,
+                    mtime_sec,
+                })
+            })
+            .collect()
+    }
+
+    fn scan_range_ast(
+        &self,
+        range: Range<usize>,
+        expr: &crate::core::query::QueryExpr,
+        filter: FileFilter,
+        scan_cap: usize,
+        ctx: &EvalContext<'_>,
+    ) -> BinaryHeap<Reverse<(i32, u32, usize)>> {
+        let mut heap: BinaryHeap<Reverse<(i32, u32, usize)>> =
+            BinaryHeap::with_capacity(scan_cap + 1);
+
+        for idx in range {
+            if (idx & 0x0FFF) == 0 && (ctx.is_cancelled)() {
+                return BinaryHeap::new();
+            }
+            let entry = self.read_node(idx);
+            let is_dir = (entry.flags & 1) != 0;
+            match filter {
+                FileFilter::FilesOnly if is_dir => continue,
+                FileFilter::DirsOnly if !is_dir => continue,
+                _ => {}
+            }
+            let Some(name) = self.read_name(entry) else {
+                continue;
+            };
+            let meta = FileMetaView {
+                name,
+                is_dir,
+                mtime_sec: entry.mtime_sec,
+                ctime_sec: entry.ctime_sec,
+                file_size: entry.file_size,
+            };
+            let res = evaluate_query(expr, meta, ctx, || self.reconstruct_path(idx));
+            if res.matched {
+                push_top_k(&mut heap, scan_cap, (res.score, entry.mtime_sec, idx));
+            }
+        }
+
+        heap
+    }
+
     fn read_node(&self, idx: usize) -> RawNode {
         let base = HEADER_SIZE + idx * ENTRY_SIZE;
         let b = &self.mmap[base..base + ENTRY_SIZE];
@@ -367,6 +530,8 @@ impl MappedFileIndex {
             name_len: u16::from_le_bytes([b[8], b[9]]),
             flags: u16::from_le_bytes([b[10], b[11]]),
             mtime_sec: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            ctime_sec: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            file_size: u64::from_le_bytes([b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27]]),
         }
     }
 
@@ -739,5 +904,92 @@ mod tests {
         streaming.update(b"56");
         streaming.update(b"789");
         assert_eq!(streaming.finalize(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn search_compiled_v2_structured_queries_should_work() {
+        use crate::core::query::parse_query;
+
+        let dir = std::env::temp_dir().join(format!("zephbar_zidx_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_path = dir.join("file_index.zidx");
+
+        // 基准时间：2026-12-04 12:00:00 UTC (1796385600)
+        let now_ts: i64 = 1_796_385_600;
+        let today_ts = (now_ts - 600) as u32;
+        let old_ts = (now_ts - 86_400 * 40) as u32;
+
+        let mut builder = IndexBuilder::new();
+        let c_root = builder.push_node_full(NO_PARENT, "C:", true, old_ts, old_ts, 0);
+        let src_dir = builder.push_node_full(c_root, "src", true, today_ts, old_ts, 0);
+        let target_dir = builder.push_node_full(c_root, "target", true, today_ts, old_ts, 0);
+        let docs_dir = builder.push_node_full(c_root, "docs", true, today_ts, today_ts, 0);
+
+        builder.push_node_full(src_dir, "main.rs", false, today_ts, old_ts, 4_096);
+        builder.push_node_full(c_root, "Cargo.toml", false, today_ts, old_ts, 1_024);
+        builder.push_node_full(target_dir, "build.rs", false, today_ts, old_ts, 2_048);
+        builder.push_node_full(
+            docs_dir,
+            "闪念设计.pdf",
+            false,
+            today_ts,
+            today_ts,
+            2_500_000,
+        );
+        builder.push_node_full(docs_dir, "report_2026.docx", false, old_ts, old_ts, 0);
+        builder.push_node_full(docs_dir, "README.md", false, today_ts, old_ts, 512);
+        builder.write_atomic(&idx_path).unwrap();
+
+        let mapped = MappedFileIndex::open(&idx_path).unwrap();
+
+        // 1. 布尔与分组：<*.rs | *.toml> !path:target
+        let q1 = parse_query("<*.rs | *.toml> !path:target", now_ts, 0).unwrap();
+        let h1 = mapped.search_compiled(&q1, FileFilter::FilesOnly, 10, &|| false);
+        let n1: Vec<&str> = h1.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(n1.len(), 2);
+        assert!(n1.contains(&"main.rs"));
+        assert!(n1.contains(&"Cargo.toml"));
+
+        // 2. 宏 + 体积 + 修改时间：doc: size:>1mb dm:today
+        let q2 = parse_query("doc: size:>1mb dm:today", now_ts, 0).unwrap();
+        let h2 = mapped.search_compiled(&q2, FileFilter::All, 10, &|| false);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].name, "闪念设计.pdf");
+
+        // 3. 空文件：empty:
+        let q3 = parse_query("empty: doc:", now_ts, 0).unwrap();
+        let h3 = mapped.search_compiled(&q3, FileFilter::FilesOnly, 10, &|| false);
+        assert_eq!(h3.len(), 1);
+        assert_eq!(h3[0].name, "report_2026.docx");
+
+        // 4. 拼音首字母 & 全拼
+        let q4a = parse_query("pinyin:sn", now_ts, 0).unwrap();
+        let h4a = mapped.search_compiled(&q4a, FileFilter::FilesOnly, 10, &|| false);
+        assert_eq!(h4a.len(), 1);
+        assert_eq!(h4a[0].name, "闪念设计.pdf");
+
+        let q4b = parse_query("pinyin:shannian", now_ts, 0).unwrap();
+        let h4b = mapped.search_compiled(&q4b, FileFilter::FilesOnly, 10, &|| false);
+        assert_eq!(h4b.len(), 1);
+        assert_eq!(h4b[0].name, "闪念设计.pdf");
+
+        // 5. 区分大小写 + 全字匹配
+        let q5 = parse_query("case:ww:README", now_ts, 0).unwrap();
+        let h5 = mapped.search_compiled(&q5, FileFilter::FilesOnly, 10, &|| false);
+        assert_eq!(h5.len(), 1);
+        assert_eq!(h5[0].name, "README.md");
+
+        let q5_miss = parse_query("case:readme", now_ts, 0).unwrap();
+        let h5_miss = mapped.search_compiled(&q5_miss, FileFilter::FilesOnly, 10, &|| false);
+        assert!(h5_miss.is_empty());
+
+        // 6. 正则
+        let q6 = parse_query(r"regex:^report_\d{4}\.docx$", now_ts, 0).unwrap();
+        let h6 = mapped.search_compiled(&q6, FileFilter::FilesOnly, 10, &|| false);
+        assert_eq!(h6.len(), 1);
+        assert_eq!(h6[0].name, "report_2026.docx");
+
+        drop(mapped);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
