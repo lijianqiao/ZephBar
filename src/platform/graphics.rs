@@ -30,18 +30,18 @@ use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, E_INVALIDARG, HWND, POINT, RECT, SIZE,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_COMPOSITE_MODE_SOURCE_COPY, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1DCRenderTarget, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRIMITIVE_BLEND_COPY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1DCRenderTarget, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -694,7 +694,8 @@ impl LiquidGlassRenderer {
             draw_res?
         };
 
-        // 3. 将固定原点离屏位图按 1:1 整数物理像素直接 SOURCE_COPY 到 DirectComposition Atlas 槽位
+        // 3. 将固定原点离屏位图按 1:1 整数物理像素矩形直接 COPY 到 DirectComposition Atlas 槽位
+        //    （显式指定物理像素 dest_rect，完全免疫 SetDpi(96) 与 backbuffer 144 DPI 间的缩放比例偏差）
         let mut update_offset = POINT::default();
         // SAFETY: BeginDraw 成功后立刻交由 SurfaceDrawGuard 托管，保证任何分支都会调用 EndDraw。
         let surface_dc: ID2D1DeviceContext =
@@ -705,19 +706,26 @@ impl LiquidGlassRenderer {
         let _guard = SurfaceDrawGuard {
             interop: &self.surface_interop,
         };
-        // SAFETY: SetDpi(96) + Identity 变换保证 update_offset 为精确整数物理像素，零浮点除法与二次采样。
+        let phys_w = (WINDOW_LOGICAL_WIDTH * scale).ceil();
+        let phys_h = (WINDOW_LOGICAL_HEIGHT * scale).ceil();
+        let dest_rect = D2D_RECT_F {
+            left: update_offset.x as f32,
+            top: update_offset.y as f32,
+            right: update_offset.x as f32 + phys_w,
+            bottom: update_offset.y as f32 + phys_h,
+        };
+        // SAFETY: SetDpi(96) + Identity 变换 + 显式物理像素 dest_rect 保证精确 1:1 像素直拷，零二次缩放与透明残影。
         unsafe {
             surface_dc.SetDpi(96.0, 96.0);
             surface_dc.SetTransform(&Matrix3x2::identity());
-            surface_dc.DrawImage(
+            surface_dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            surface_dc.DrawBitmap(
                 &backbuffer,
-                Some(&Vector2 {
-                    x: update_offset.x as f32,
-                    y: update_offset.y as f32,
-                }),
-                None,
+                Some(&dest_rect),
+                1.0,
                 D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                D2D1_COMPOSITE_MODE_SOURCE_COPY,
+                None,
+                None,
             );
         }
 
