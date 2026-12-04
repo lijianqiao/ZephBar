@@ -8,10 +8,10 @@
 #define ZEPH_VER_MINOR 2
 #endif
 #ifndef ZEPH_VER_PATCH
-#define ZEPH_VER_PATCH 2
+#define ZEPH_VER_PATCH 3
 #endif
 #ifndef ZEPH_VER_STR
-#define ZEPH_VER_STR "0.2.2"
+#define ZEPH_VER_STR "0.2.3"
 #endif
 
 // 主应用图标（资源 ID = 1：资源管理器、任务管理器、快捷方式及运行期托盘统一加载）

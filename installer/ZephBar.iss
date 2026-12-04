@@ -2,7 +2,7 @@
 ; 用法：iscc /DAppVersion=0.1.0 /DSourceExe=..\target\release\ZephBar.exe installer\ZephBar.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.2.3"
 #endif
 
 #ifndef SourceExe
@@ -33,6 +33,7 @@ UninstallDisplayName=ZephBar (闪念)
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
+AppMutex=Local\ZephBar_SingleInstance_Mutex
 CloseApplications=yes
 RestartApplications=no
 OutputDir=..\dist
@@ -61,4 +62,39 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\ZephBar.exe"; Description: "Launch ZephBar now (Alt + Space)"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "{sys}\sc.exe"; Parameters: "stop ZephIndexSvc"; Flags: runhidden; RunOnceId: "StopZephSvcOnUninstall"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM ZephBar.exe"; Flags: runhidden; RunOnceId: "StopZephBarOnUninstall"
+
+[Code]
+var
+  ServiceWasRunning: Boolean;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  ServiceWasRunning := False;
+  // 若已安装可选全盘索引服务 ZephIndexSvc（与 ZephBar.exe 共用同一可执行文件），覆盖前先安全停止以免锁死 .exe
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'query ZephIndexSvc', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    if Exec(ExpandConstant('{sys}\sc.exe'), 'stop ZephIndexSvc', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      ServiceWasRunning := True;
+      Sleep(500);
+    end;
+  end;
+  // 覆盖安装前强制清理任何仍在托盘驻留或尚未完全释放句柄的 ZephBar.exe，彻底避免 DeleteFile code 5 报错
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ZephBar.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and ServiceWasRunning then
+  begin
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start ZephIndexSvc', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;

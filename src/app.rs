@@ -26,10 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostMessageW,
     PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER,
 };
 
 /// Win32 标准鼠标移出窗口客户区消息（与 `TrackMouseEvent(TME_LEAVE)` 配对）
@@ -812,14 +813,14 @@ impl AppContext {
             }
             SettingsAction::ApplyReadyUpdate => {
                 if let UpdateUiState::Ready { info, package_path } = self.update_state.clone() {
+                    // 先隐藏界面、摘除托盘图标并刷盘 SQLite WAL，拉起安装器后立即彻底终止进程，
+                    // 确保 Windows 内核瞬间释放 ZephBar.exe 文件锁，避免覆写报 DeleteFile code 5
+                    self.hide_launcher();
+                    let _ = self.db.checkpoint_truncate();
                     match launch_update_installer(&package_path, info.is_portable_asset) {
                         Ok(()) => {
-                            self.hide_launcher();
-                            // SAFETY: 已拉起校验通过的安装器/更新脚本，干净退出当前进程以便替换主程序。
-                            unsafe {
-                                PostQuitMessage(0);
-                            }
-                            return;
+                            self.tray = None;
+                            std::process::exit(0);
                         }
                         Err(err) => {
                             toast_msg = Some(format!("{err}"));
@@ -2866,6 +2867,9 @@ unsafe extern "system" fn main_wnd_proc(
             | WM_APP_TRAY
             | WM_APP_PILL_CLICK
             | WM_ACTIVATE
+            | WM_CLOSE
+            | WM_QUERYENDSESSION
+            | WM_ENDSESSION
             | WM_TIMER
             | WM_KEYDOWN
             | WM_SYSKEYDOWN
@@ -2964,6 +2968,20 @@ unsafe extern "system" fn main_wnd_proc(
         WM_ACTIVATE => {
             if !ctx.suppress_blur_hide {
                 ctx.hide_launcher();
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_CLOSE | WM_ENDSESSION => {
+            if msg == WM_ENDSESSION && wparam.0 == 0 {
+                return LRESULT(0);
+            }
+            ctx.hide_launcher();
+            let _ = ctx.db.checkpoint_truncate();
+            ctx.tray = None;
+            // SAFETY: 响应安装器 Restart Manager / 系统关机优雅退出消息循环。
+            unsafe {
+                PostQuitMessage(0);
             }
             LRESULT(0)
         }

@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::core::clipboard_mgr::sha256_hex;
 use crate::error::{ZephError, ZephResult};
-use crate::platform::http::{http_download_to_file, http_request};
+use crate::platform::http::{http_download_to_file, http_request, http_resolve_redirect_location};
 
 /// 编译期当前应用版本号
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,8 +27,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/lijianqiao/ZephBar/releases/latest";
 
-/// GitHub Releases 网页兜底地址（便于无校验和或网络受限时手动查看）
+/// GitHub Releases 网页兜底与零限流 302 探测地址（不消耗 `api.github.com` 60 次/小时匿名配额）
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/lijianqiao/ZephBar/releases/latest";
+const GITHUB_RELEASES_DOWNLOAD_BASE: &str =
+    "https://github.com/lijianqiao/ZephBar/releases/download";
 
 /// 更新包最大安全体积上限（64 MB，当前 ZephBar 实际包体约 2~4 MB）
 const MAX_UPDATE_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -225,8 +227,53 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> ZephResult<()> {
     }
 }
 
-/// 检查 GitHub Releases 最新版本（应在后台 IO 线程调用）
+/// 从 `https://github.com/lijianqiao/ZephBar/releases/tag/vX.Y.Z` 重定向地址推导确定性 Release 资产信息
+pub fn release_info_from_latest_redirect(location: &str, is_portable: bool) -> Option<ReleaseInfo> {
+    let trimmed = location.trim();
+    if !trimmed.starts_with("https://github.com/lijianqiao/ZephBar/releases/tag/") {
+        return None;
+    }
+    let clean = trimmed.split(['?', '#']).next()?;
+    let tag_name = clean.rsplit('/').next()?.trim();
+    parse_semver(tag_name)?;
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let asset_name = if is_portable {
+        format!("ZephBar-v{version}-windows-x64-portable.zip")
+    } else {
+        format!("ZephBar-v{version}-windows-x64-setup.exe")
+    };
+    let asset_download_url = format!("{GITHUB_RELEASES_DOWNLOAD_BASE}/{tag_name}/{asset_name}");
+    let sha256sums_url = Some(format!(
+        "{GITHUB_RELEASES_DOWNLOAD_BASE}/{tag_name}/SHA256SUMS.txt"
+    ));
+
+    Some(ReleaseInfo {
+        version,
+        tag_name: tag_name.to_string(),
+        html_url: clean.to_string(),
+        asset_name,
+        asset_download_url,
+        sha256sums_url,
+        is_portable_asset: is_portable,
+    })
+}
+
+/// 检查 GitHub Releases 最新版本（优先走 `releases/latest` 302 零限流探测，失败时兜底 REST API）
 pub fn check_latest_release(is_portable: bool) -> ZephResult<UpdateCheckOutcome> {
+    // 1. 优先走网页 302 重定向探测：完全不受 `api.github.com` 共享 IP 每小时 60 次匿名限流影响
+    if let Ok(Some(location)) = http_resolve_redirect_location(GITHUB_RELEASES_PAGE_URL, 8000)
+        && let Some(info) = release_info_from_latest_redirect(&location, is_portable)
+    {
+        return if is_newer_version(CURRENT_VERSION, &info.version) {
+            Ok(UpdateCheckOutcome::Available(info))
+        } else {
+            Ok(UpdateCheckOutcome::UpToDate {
+                current: CURRENT_VERSION.to_string(),
+            })
+        };
+    }
+
+    // 2. 若代理改写 HEAD 重定向，自动回退至 GitHub REST API
     let resp = http_request(
         "GET",
         GITHUB_LATEST_RELEASE_URL,
@@ -327,7 +374,7 @@ pub fn launch_update_installer(package_path: &Path, is_portable_asset: bool) -> 
 
     if !is_portable_asset {
         Command::new(package_path)
-            .arg("/CLOSEAPPLICATIONS")
+            .args(["/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS"])
             .spawn()
             .map_err(|e| ZephError::Network(format!("启动安装程序失败: {e}")))?;
         return Ok(());
@@ -473,5 +520,32 @@ mod tests {
         assert!(!pkg.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_location_parser_should_build_deterministic_release_info() {
+        let loc = "https://github.com/lijianqiao/ZephBar/releases/tag/v0.2.3";
+        let setup = release_info_from_latest_redirect(loc, false).unwrap();
+        assert_eq!(setup.version, "0.2.3");
+        assert_eq!(setup.tag_name, "v0.2.3");
+        assert_eq!(setup.asset_name, "ZephBar-v0.2.3-windows-x64-setup.exe");
+        assert_eq!(
+            setup.asset_download_url,
+            "https://github.com/lijianqiao/ZephBar/releases/download/v0.2.3/ZephBar-v0.2.3-windows-x64-setup.exe"
+        );
+        assert_eq!(
+            setup.sha256sums_url.as_deref(),
+            Some("https://github.com/lijianqiao/ZephBar/releases/download/v0.2.3/SHA256SUMS.txt")
+        );
+
+        let portable = release_info_from_latest_redirect(loc, true).unwrap();
+        assert!(portable.is_portable_asset);
+        assert_eq!(
+            portable.asset_name,
+            "ZephBar-v0.2.3-windows-x64-portable.zip"
+        );
+        assert!(
+            release_info_from_latest_redirect("https://evil.example/tag/v9.9.9", false).is_none()
+        );
     }
 }

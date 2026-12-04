@@ -1,6 +1,6 @@
 [package]
 name = "zeph-bar"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 authors = ["李剑桥 (lijianqiao)"]
 description = "Ultra-lightweight pure-native Liquid Glass & Dynamic Island launcher for Windows"

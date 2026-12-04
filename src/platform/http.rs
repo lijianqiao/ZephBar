@@ -12,10 +12,11 @@ use std::path::Path;
 
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -354,6 +355,132 @@ pub fn http_download_to_file(
         Err(err) => {
             let _ = fs::remove_file(&part_path);
             Err(err)
+        }
+    }
+}
+
+/// 发起禁止自动重定向的 `HEAD` 请求并提取 HTTP 3xx `Location` 响应头（用于 GitHub `releases/latest` 零限流版本探测）
+pub fn http_resolve_redirect_location(url: &str, timeout_ms: i32) -> ZephResult<Option<String>> {
+    let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut host_buf = [0u16; 256];
+    let mut path_buf = [0u16; 4096];
+    let mut uc = URL_COMPONENTS {
+        dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+        lpszHostName: PWSTR(host_buf.as_mut_ptr()),
+        dwHostNameLength: host_buf.len() as u32,
+        lpszUrlPath: PWSTR(path_buf.as_mut_ptr()),
+        dwUrlPathLength: path_buf.len() as u32,
+        ..Default::default()
+    };
+
+    // SAFETY: WinHttpCrackUrl 将拆解后的主机名与路径写入固定有效缓冲区。
+    unsafe {
+        WinHttpCrackUrl(&url_wide[..url_wide.len() - 1], 0, &raw mut uc)
+            .map_err(|e| ZephError::Network(format!("解析 URL 失败: {e}")))?;
+    }
+
+    if uc.nScheme.0 != 2 {
+        return Err(ZephError::Network("仅支持 HTTPS 重定向探测".into()));
+    }
+    let port = uc.nPort;
+    let host_len = host_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let path_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let host_str = String::from_utf16_lossy(&host_buf[..host_len]);
+    let path_str = if path_len == 0 {
+        "/".to_string()
+    } else {
+        String::from_utf16_lossy(&path_buf[..path_len])
+    };
+
+    let host_w = HSTRING::from(host_str.as_str());
+    let path_w = HSTRING::from(path_str.as_str());
+    let verb_w = HSTRING::from("HEAD");
+
+    // SAFETY: 三个 WinHTTP 句柄均受 HInternetGuard 托管释放，WinHttpSetOption 传入固定 u32 策略值。
+    unsafe {
+        let session = HInternetGuard::from_raw(
+            WinHttpOpen(
+                w!("ZephBar/1.0"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ),
+            "WinHttpOpen 初始化失败",
+        )?;
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let connect = HInternetGuard::from_raw(
+            WinHttpConnect(session.0, &host_w, port, 0),
+            "WinHttpConnect 连接失败",
+        )?;
+        let request = HInternetGuard::from_raw(
+            WinHttpOpenRequest(
+                connect.0,
+                &verb_w,
+                &path_w,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                core::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            ),
+            "WinHttpOpenRequest 失败",
+        )?;
+
+        let never_redirect: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let opt_bytes = core::slice::from_raw_parts(
+            (&raw const never_redirect).cast::<u8>(),
+            std::mem::size_of::<u32>(),
+        );
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(opt_bytes),
+        )
+        .map_err(|e| ZephError::Network(format!("设置重定向策略失败: {e}")))?;
+
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+            .map_err(|e| ZephError::Network(format!("发送探测请求失败: {e}")))?;
+        WinHttpReceiveResponse(request.0, core::ptr::null_mut())
+            .map_err(|e| ZephError::Network(format!("接收探测响应失败: {e}")))?;
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut status).cast()),
+            &raw mut status_len,
+            core::ptr::null_mut(),
+        );
+        if !(300..=399).contains(&status) {
+            return Ok(None);
+        }
+
+        let mut loc_buf = [0u16; 1024];
+        let mut loc_bytes = (loc_buf.len() * std::mem::size_of::<u16>()) as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr().cast()),
+            &raw mut loc_bytes,
+            core::ptr::null_mut(),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let u16_len = (loc_bytes as usize / 2).min(loc_buf.len());
+        let loc = String::from_utf16_lossy(&loc_buf[..u16_len])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if loc.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(loc))
         }
     }
 }
