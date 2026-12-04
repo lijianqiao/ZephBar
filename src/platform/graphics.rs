@@ -2047,29 +2047,45 @@ fn render_layered_pill_window(
             let pill = RectF::from_xywh(pill_left, pad_top, actual_pill_w, pill_h);
             let r = pill_h * 0.5;
 
-            // 柔和外投影
+            // 柔和外投影（保证浮于主液态玻璃窗之上时仍有清晰层次感）
             let shadow_brush = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.06,
                     g: 0.11,
                     b: 0.22,
-                    a: 0.075,
+                    a: 0.11,
                 },
                 None,
             )?;
             rt.FillRoundedRectangle(
                 &to_rounded_rect(
-                    RectF::from_xywh(pill.left, pill.top + 2.5, pill.width(), pill.height()),
+                    RectF::from_xywh(pill.left, pill.top + 3.0, pill.width(), pill.height()),
                     r,
                 ),
                 &shadow_brush,
             );
 
-            // 浅白玻璃胶囊体与 1px 高光描边
+            // 浅白玻璃胶囊体、1px 柔和外轮廓与内高光描边
             let fill_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_fill), None)?;
+            let outer_rim_brush =
+                rt.CreateSolidColorBrush(&to_d2d_color(theme.keycap_border), None)?;
             let border_brush = rt.CreateSolidColorBrush(&to_d2d_color(theme.toast_border), None)?;
             rt.FillRoundedRectangle(&to_rounded_rect(pill, r), &fill_brush);
-            rt.DrawRoundedRectangle(&to_rounded_rect(pill, r), &border_brush, 1.0, None);
+            rt.DrawRoundedRectangle(&to_rounded_rect(pill, r), &outer_rim_brush, 1.0, None);
+            rt.DrawRoundedRectangle(
+                &to_rounded_rect(
+                    RectF::from_xywh(
+                        pill.left + 0.75,
+                        pill.top + 0.75,
+                        pill.width() - 1.5,
+                        pill.height() - 1.5,
+                    ),
+                    (r - 0.75).max(0.0),
+                ),
+                &border_brush,
+                0.75,
+                None,
+            );
 
             // 左侧 3.5px 语义微光状态点
             let dot_brush = rt.CreateSolidColorBrush(&to_d2d_color(dot_color), None)?;

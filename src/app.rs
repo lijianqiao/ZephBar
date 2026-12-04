@@ -402,7 +402,7 @@ impl AppContext {
         self.render_now();
         self.sync_pill_idle_visibility();
         self.window_shown = true;
-        show_and_focus(self.hwnd);
+        self.focus_main_window();
 
         // 首帧上屏后异步刷新 scripts/ 与 Inbox.md 最近记录，确保热呼出主线程零磁盘扫描阻塞
         let _ = self.io_tx.try_send(IoTask::RefreshUserAssets {
@@ -547,8 +547,19 @@ impl AppContext {
         self.render_now();
         self.sync_pill_idle_visibility();
         self.window_shown = true;
-        show_and_focus(self.hwnd);
+        self.focus_main_window();
         self.start_anim_timer();
+    }
+
+    fn focus_main_window(&self) {
+        show_and_focus(self.hwnd);
+        self.raise_toast_if_visible();
+    }
+
+    fn raise_toast_if_visible(&self) {
+        if let Some(toast) = &self.toast {
+            toast.raise_if_visible();
+        }
     }
 
     fn show_toast(&mut self, message: &str) {
@@ -558,8 +569,9 @@ impl AppContext {
     fn show_toast_for(&mut self, message: &str, duration_ms: u32) {
         let tone = infer_toast_tone(message);
         if let Some(toast) = &mut self.toast {
-            let dpi = toast.reposition_and_show();
+            let (x, y, w, h, dpi) = toast.target_rect();
             let _ = render_toast_layered_window(toast.hwnd, tone, message, dpi, 255);
+            toast.show_topmost_at(x, y, w, h);
             self.set_timer(TIMER_TOAST_HIDE, duration_ms);
         }
     }
@@ -1016,7 +1028,7 @@ impl AppContext {
         self.suppress_blur_hide = false;
 
         let Some(new_dir) = picked else {
-            show_and_focus(self.hwnd);
+            self.focus_main_window();
             return;
         };
 
@@ -1053,7 +1065,7 @@ impl AppContext {
 
         let snap = self.build_settings_snapshot();
         self.state.settings.rebuild(&snap);
-        show_and_focus(self.hwnd);
+        self.focus_main_window();
         self.render_now();
     }
 
@@ -2890,10 +2902,6 @@ unsafe extern "system" fn main_wnd_proc(
         // SAFETY: 默认消息转发至 Win32 DefWindowProcW。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
-        return LRESULT(0);
-    }
-
     // SAFETY: GWLP_USERDATA 在 run() 存活期内指向同一 UI STA 线程上的有效 RefCell<AppContext>。
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<AppContext>;
     if ptr.is_null() {
@@ -2902,6 +2910,13 @@ unsafe extern "system" fn main_wnd_proc(
     }
     // SAFETY: ptr 非空且与主线程生命周期绑定，通过 RefCell 动态借用杜绝重入可变引用别名（Aliasing UB）。
     let cell = unsafe { &*ptr };
+
+    if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
+        if let Ok(ctx) = cell.try_borrow() {
+            ctx.raise_toast_if_visible();
+        }
+        return LRESULT(0);
+    }
 
     if msg == WM_APP_TRAY {
         let tray_msg = (lparam.0 as u32) & 0xFFFF;
@@ -3102,11 +3117,13 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = unpack_lparam_xy(lparam);
             ctx.on_mouse_click(x, y, true);
+            ctx.raise_toast_if_visible();
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
             let (x, y) = unpack_lparam_xy(lparam);
             ctx.on_mouse_click(x, y, false);
+            ctx.raise_toast_if_visible();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

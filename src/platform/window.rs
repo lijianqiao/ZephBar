@@ -30,11 +30,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, LoadCursorW, PostMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_NCCREATE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_NCCREATE, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -164,7 +165,7 @@ impl ToastWindow {
             let _ = RegisterClassExW(&wc);
 
             let (x, y, w, h, dpi) =
-                compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 24.0);
+                compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 16.0);
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -187,17 +188,46 @@ impl ToastWindow {
         }
     }
 
-    /// 定位到当前鼠标所在屏幕顶部居中并无焦点展示
-    pub fn reposition_and_show(&mut self) -> u32 {
-        let (x, y, w, h, dpi) =
-            compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 24.0);
-        self.dpi = dpi;
-        // SAFETY: SWP_NOACTIVATE + SW_SHOWNOACTIVATE 确保弹出微胶囊时绝不抢走用户当前软件焦点。
+    /// 计算当前鼠标所在屏幕顶部居中的物理位置与 DPI（先渲染再置顶展示，避免旧内容闪一帧）
+    pub fn target_rect(&mut self) -> (i32, i32, i32, i32, u32) {
+        let rect = compute_cursor_monitor_rect(TOAST_WIDTH + 24.0, TOAST_HEIGHT + 16.0);
+        self.dpi = rect.4;
+        rect
+    }
+
+    /// 定位到目标坐标并强制置于 `HWND_TOPMOST` Z 序最前（严格浮于已呼出的主窗口/设置页之上，绝不抢焦点）
+    pub fn show_topmost_at(&self, x: i32, y: i32, w: i32, h: i32) {
+        // SAFETY: 去掉 SWP_NOZORDER 并指定 HWND_TOPMOST + SWP_NOACTIVATE | SWP_SHOWWINDOW，
+        // 确保即使主窗口本身是前台 TOPMOST 窗口，微胶囊依然严格排在其前方且不夺取输入焦点。
         unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
-        dpi
+    }
+
+    /// 若当前微胶囊正在显示，将其重新拉回 `HWND_TOPMOST` Z 序最前（防止主窗聚焦或点击时盖住提示）
+    pub fn raise_if_visible(&self) {
+        // SAFETY: 仅在窗口可见时调整 Z 序，不移动、不改尺寸、不抢焦点。
+        unsafe {
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub fn hide(&self) {
@@ -428,5 +458,99 @@ pub fn pick_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         let path_str = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.0.cast()));
         path_str.map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};
+
+    /// 验证窗口 `upper` 在 Win32 Z 序中严格位于 `lower` 前方（从 upper 向 GW_HWNDNEXT 遍历能遇到 lower）
+    fn is_strictly_above(upper: HWND, lower: HWND) -> bool {
+        // SAFETY: 仅只读遍历系统顶层窗口链表。
+        unsafe {
+            let mut cur = GetWindow(upper, GW_HWNDNEXT).unwrap_or_default();
+            let mut guard = 0usize;
+            while !cur.0.is_null() && guard < 2048 {
+                if cur == lower {
+                    return true;
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+                guard += 1;
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn toast_window_should_stay_above_main_window_in_z_order() {
+        let mut toast = ToastWindow::create().expect("创建 ToastWindow 失败");
+        // SAFETY: 创建与主交互窗同样带 WS_EX_TOPMOST 的测试窗口，测试结束后立即销毁。
+        let main_hwnd = unsafe {
+            let instance = GetModuleHandleW(None).expect("获取模块句柄失败");
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                TOAST_CLASS_NAME,
+                w!("ZephBar Test Main"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                40,
+                40,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("创建测试主窗失败")
+        };
+
+        // 1. 先把主窗提到 TOPMOST 最前（模拟用户已呼出设置页/主窗）
+        // SAFETY: 仅把测试窗口提到顶层用于模拟主窗在前台。
+        unsafe {
+            let _ = SetWindowPos(
+                main_hwnd,
+                Some(HWND_TOPMOST),
+                -32000,
+                -32000,
+                40,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+
+        // 2. 弹出 ToastWindow，验证其严格排在主窗前方
+        let (_, _, w, h, _) = toast.target_rect();
+        toast.show_topmost_at(-32000, -32000, w, h);
+        assert!(
+            is_strictly_above(toast.hwnd, main_hwnd),
+            "弹出 ToastWindow 后应严格位于主 TOPMOST 窗口前方"
+        );
+
+        // 3. 模拟主窗再次被置顶聚焦后，调用 raise_if_visible 应把 Toast 重新拉回最前
+        // SAFETY: 再次将测试主窗提到最前。
+        unsafe {
+            let _ = SetWindowPos(
+                main_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        toast.raise_if_visible();
+        assert!(
+            is_strictly_above(toast.hwnd, main_hwnd),
+            "主窗重新聚焦后 raise_if_visible 应保持 Toast 位于主窗前方"
+        );
+
+        toast.hide();
+        // SAFETY: 销毁测试窗口。
+        unsafe {
+            let _ = DestroyWindow(main_hwnd);
+        }
     }
 }
