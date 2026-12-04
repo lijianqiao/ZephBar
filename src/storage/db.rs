@@ -185,6 +185,33 @@ impl StorageDb {
         map
     }
 
+    /// 查询全局跨前缀聚合的高频目标 Frecency 加权分（用于空输入自解释推荐流）
+    pub fn load_global_frecency_scores(&self, now_ts: i64) -> HashMap<String, i32> {
+        let mut map = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT target_id, SUM(hit_count), MAX(last_used_ts) FROM frecency_stats GROUP BY target_id",
+        ) else {
+            return map;
+        };
+
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) else {
+            return map;
+        };
+
+        for row in rows.flatten() {
+            let (target_id, hits, last_ts) = row;
+            let age_secs = (now_ts - last_ts).max(0);
+            map.insert(target_id, compute_frecency_bonus(hits, age_secs));
+        }
+        map
+    }
+
     /// 写入或去重刷新剪贴板条目，返回其行 ID
     pub fn upsert_clipboard_item(&self, item: &NewClipItem, now_ts: i64) -> ZephResult<i64> {
         self.conn.execute(

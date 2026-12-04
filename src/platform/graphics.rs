@@ -48,9 +48,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -71,11 +71,12 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, implement, w};
 
-use crate::core::router::MODE_BAR_TABS;
+use crate::core::router::{ItemKind, MODE_BAR_TABS};
 use crate::error::{ZephError, ZephResult};
 use crate::ui::layout::{
-    IslandLayout, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF, TOAST_HEIGHT, TOAST_WIDTH,
-    WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH, compute_frame_layout, compute_preview_body_rect,
+    HEADER_TOTAL_HEIGHT, IslandLayout, LIST_PADDING_Y, PILL_IDLE_HEIGHT, PILL_IDLE_WIDTH, RectF,
+    TOAST_HEIGHT, TOAST_WIDTH, WINDOW_LOGICAL_HEIGHT, WINDOW_LOGICAL_WIDTH,
+    compute_frame_layout_ex, compute_highlight_ranges_utf16, compute_preview_body_rect,
     compute_settings_header_layout, compute_settings_row_rects,
 };
 use crate::ui::settings::SETTINGS_TABS;
@@ -196,7 +197,6 @@ struct CachedBrushes {
     selection_fill: ID2D1SolidColorBrush,
     selection_border: ID2D1SolidColorBrush,
     selection_shadow: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
     hover_fill: ID2D1SolidColorBrush,
     rail_bg: ID2D1SolidColorBrush,
     rail_border: ID2D1SolidColorBrush,
@@ -206,10 +206,6 @@ struct CachedBrushes {
     pill_active_border: ID2D1SolidColorBrush,
     pill_idle_bg: ID2D1SolidColorBrush,
     badge_default_bg: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
-    keycap_bg: ID2D1SolidColorBrush,
-    #[allow(dead_code)]
-    keycap_border: ID2D1SolidColorBrush,
     #[allow(dead_code)]
     switch_off_bg: ID2D1SolidColorBrush,
     #[allow(dead_code)]
@@ -260,8 +256,6 @@ impl CachedBrushes {
                 )?,
                 pill_idle_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(255, 255, 255, 0.34))?,
                 badge_default_bg: create_solid_brush(&dc, theme.accent_soft_bg)?,
-                keycap_bg: create_solid_brush(&dc, theme.keycap_bg)?,
-                keycap_border: create_solid_brush(&dc, theme.keycap_border)?,
                 switch_off_bg: create_solid_brush(&dc, theme.switch_off_bg)?,
                 switch_knob: create_solid_brush(&dc, theme.switch_knob)?,
                 confirm_bg: create_solid_brush(&dc, ColorRgba::from_rgb8(220, 68, 55, 0.14))?,
@@ -301,12 +295,10 @@ pub struct LiquidGlassRenderer {
     dwrite_factory: IDWriteFactory,
     fmt_search: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
-    #[allow(dead_code)]
     fmt_value_primary: IDWriteTextFormat,
     fmt_subtitle: IDWriteTextFormat,
     fmt_tag: IDWriteTextFormat,
     fmt_action: IDWriteTextFormat,
-    #[allow(dead_code)]
     fmt_keycap: IDWriteTextFormat,
     #[allow(dead_code)]
     fmt_section: IDWriteTextFormat,
@@ -537,13 +529,16 @@ impl LiquidGlassRenderer {
         let scale = self.dpi as f32 / 96.0;
         let opacity = state.springs.opacity.value.clamp(0.0, 1.0);
         let show_submenu = state.mode == IslandMode::SubMenu;
-        let layout = compute_frame_layout(
+        let (sel_vis_idx, sel_has_sub) = state.selected_vis_row_info();
+        let layout = compute_frame_layout_ex(
             state.springs.width.value,
             state.springs.height.value,
             state.springs.corner_radius.value,
             state.results.len(),
             show_submenu,
             state.prefix_label(),
+            sel_vis_idx,
+            sel_has_sub,
         );
 
         // 1. 同步更新底层毛玻璃圆角裁剪几何体（GPU 属性直接赋值，无窗口 resize 闪烁）
@@ -1017,7 +1012,7 @@ impl LiquidGlassRenderer {
         Ok(())
     }
 
-    /// 绘制候选列表（细分隔线、选中微光胶囊、标题/副标题与右侧标签）
+    /// 绘制高信噪比候选列表（滑行纯白浮起选卡、语义矢量图标、关键词高亮、选中按需展开元数据与渐进式键帽）
     unsafe fn draw_candidate_list(
         &self,
         dc: &ID2D1DeviceContext,
@@ -1031,7 +1026,7 @@ impl LiquidGlassRenderer {
 
         // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话。
         unsafe {
-            // 极细分隔线
+            // 1. 极细分隔线
             dc.DrawLine(
                 Vector2 {
                     x: cap.left + 16.0,
@@ -1047,6 +1042,44 @@ impl LiquidGlassRenderer {
             );
 
             let (start_idx, visible_items) = state.visible_results_window();
+            if visible_items.is_empty() {
+                return Ok(());
+            }
+
+            // 2. 鼠标悬停非选中行时渲染轻微透明高亮
+            if let Some(hover_idx) = state.hovered_vis_row
+                && start_idx + hover_idx != state.selected_index
+                && let Some(hrow) = layout.row_rects.get(hover_idx)
+                && hrow.bottom <= cap.bottom - 4.0
+            {
+                dc.FillRoundedRectangle(&to_rounded_rect(*hrow, 10.0), &self.brushes.hover_fill);
+            }
+
+            // 3. 阻尼滑行的纯白微光浮起选中卡片（由 sel_y / sel_h 弹簧驱动 Y 轴与高度平滑形变）
+            let list_origin_y = cap.top + HEADER_TOTAL_HEIGHT + LIST_PADDING_Y;
+            let card_top = list_origin_y + state.springs.sel_y.value;
+            let card_bottom = (card_top + state.springs.sel_h.value).min(cap.bottom - 6.0);
+            if card_bottom > card_top + 16.0 {
+                let card_rect =
+                    RectF::new(cap.left + 10.0, card_top, cap.right - 10.0, card_bottom);
+                let sh_rect = RectF::new(
+                    card_rect.left,
+                    card_rect.top + 2.0,
+                    card_rect.right,
+                    card_rect.bottom + 2.0,
+                );
+                dc.FillRoundedRectangle(
+                    &to_rounded_rect(sh_rect, 12.0),
+                    &self.brushes.selection_shadow,
+                );
+                let rr = to_rounded_rect(card_rect, 12.0);
+                dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
+                dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 1.0, None);
+            }
+
+            let keycap_alpha = state.springs.keycap_opacity.value.clamp(0.0, 1.0);
+            let query_text = state.input.text();
+
             for (vis_idx, (row, item)) in layout
                 .row_rects
                 .iter()
@@ -1058,66 +1091,130 @@ impl LiquidGlassRenderer {
                 }
 
                 let abs_idx = start_idx + vis_idx;
-                if abs_idx == state.selected_index {
-                    let sh_rect = RectF::new(row.left, row.top + 2.0, row.right, row.bottom + 2.0);
-                    dc.FillRoundedRectangle(
-                        &to_rounded_rect(sh_rect, 12.0),
-                        &self.brushes.selection_shadow,
-                    );
-                    let rr = to_rounded_rect(*row, 12.0);
-                    dc.FillRoundedRectangle(&rr, &self.brushes.selection_fill);
-                    dc.DrawRoundedRectangle(&rr, &self.brushes.selection_border, 1.0, None);
-                }
+                let is_selected = abs_idx == state.selected_index;
+                let is_hovered = state.hovered_vis_row == Some(vis_idx);
+                let show_sub = is_selected && item.has_expandable_subtitle();
+                let show_row_keycaps = keycap_alpha > 0.02
+                    && ((state.modifier_keycaps_active && is_selected) || is_hovered);
 
-                // 左侧图标槽：颜色剪贴板条目渲染真实色块，常规条目复用浅蓝默认槽画刷
-                let badge_rect = RectF::from_xywh(row.left + 12.0, row.top + 11.0, 28.0, 28.0);
+                // 左侧 24×24 语义图标槽（颜色项绘真实色块，其余绘 1.4px 纯矢量图标）
+                let icon_y = if show_sub {
+                    row.top + 8.0
+                } else {
+                    row.top + (row.height() - 24.0) * 0.5
+                };
+                let badge_rect = RectF::from_xywh(row.left + 12.0, icon_y, 24.0, 24.0);
                 if let Some(swatch) = item.color_rgba {
                     let swatch_brush = create_solid_brush(dc, swatch)?;
-                    dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 8.0), &swatch_brush);
+                    dc.FillRoundedRectangle(&to_rounded_rect(badge_rect, 7.0), &swatch_brush);
                     dc.DrawRoundedRectangle(
-                        &to_rounded_rect(badge_rect, 8.0),
+                        &to_rounded_rect(badge_rect, 7.0),
                         &self.brushes.divider,
                         0.9,
                         None,
                     );
                 } else {
-                    dc.FillRoundedRectangle(
-                        &to_rounded_rect(badge_rect, 8.0),
+                    draw_item_kind_icon(
+                        dc,
+                        badge_rect,
+                        item.kind(),
                         &self.brushes.badge_default_bg,
+                        if is_selected {
+                            &self.brushes.caret
+                        } else {
+                            &self.brushes.text_secondary
+                        },
                     );
                 }
 
-                let tag_text = if item.pinned {
-                    format!("置顶 · {}", item.tag)
+                // 右侧预留区宽度：显示键帽时预留约 140px，常规轻标签预留 88px
+                let right_reserve = if show_row_keycaps { 146.0 } else { 94.0 };
+                let title_x = row.left + 46.0;
+                let title_w = (row.width() - 46.0 - right_reserve).max(40.0);
+                let title_y = if show_sub {
+                    row.top + 7.0
                 } else {
-                    item.tag.clone()
+                    row.top + (row.height() - 20.0) * 0.5
                 };
-                let title_x = row.left + 52.0;
-                let title_w = (row.width() - 150.0).max(40.0);
-                draw_single_line(
+
+                // 主标题支持关键词匹配高亮（DirectWrite SetDrawingEffect + SemiBold）
+                let hl_ranges = compute_highlight_ranges_utf16(&item.title, query_text);
+                draw_highlighted_single_line(
                     &self.dwrite_factory,
                     dc,
                     &item.title,
                     &self.fmt_title,
                     &self.brushes.text_primary,
-                    RectF::from_xywh(title_x, row.top + 6.0, title_w, 20.0),
+                    &self.brushes.caret,
+                    &hl_ranges,
+                    RectF::from_xywh(title_x, title_y, title_w, 20.0),
                 )?;
-                draw_single_line(
-                    &self.dwrite_factory,
-                    dc,
-                    &item.subtitle,
-                    &self.fmt_subtitle,
-                    &self.brushes.text_secondary,
-                    RectF::from_xywh(title_x, row.top + 26.0, title_w, 18.0),
-                )?;
-                draw_single_line(
-                    &self.dwrite_factory,
-                    dc,
-                    &tag_text,
-                    &self.fmt_tag,
-                    &self.brushes.text_secondary,
-                    RectF::from_xywh(row.right - 94.0, row.top + 14.0, 80.0, 20.0),
-                )?;
+
+                // 次级元数据（文件路径、大小、汇率日期等）默认隐藏，仅在选中行卡片内部按需展开
+                if show_sub {
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        &item.subtitle,
+                        &self.fmt_subtitle,
+                        &self.brushes.text_secondary,
+                        RectF::from_xywh(
+                            title_x,
+                            row.top + 30.0,
+                            (row.width() - 62.0).max(40.0),
+                            18.0,
+                        ),
+                    )?;
+                }
+
+                // 右侧区域：渐进式键帽优先，默认仅展示克制轻标签或计算/译文核心强调
+                if show_row_keycaps {
+                    let kc_y = if show_sub {
+                        row.top + 8.0
+                    } else {
+                        row.top + (row.height() - 20.0) * 0.5
+                    };
+                    let verb = format!("↵ {}", item.primary_verb());
+                    let caps: &[&str] = if !item.sub_actions.is_empty() {
+                        &[verb.as_str(), "Tab 动作"]
+                    } else {
+                        &[verb.as_str()]
+                    };
+                    draw_keycap_group(
+                        &self.dwrite_factory,
+                        dc,
+                        &self.fmt_keycap,
+                        &self.theme,
+                        row.right - 12.0,
+                        kc_y,
+                        caps,
+                        keycap_alpha,
+                    )?;
+                } else {
+                    let tag_text = if item.pinned {
+                        format!("置顶 · {}", item.tag)
+                    } else {
+                        item.tag.clone()
+                    };
+                    let tag_y = if show_sub {
+                        row.top + 8.0
+                    } else {
+                        row.top + (row.height() - 20.0) * 0.5
+                    };
+                    let (tag_fmt, tag_brush) = if item.kind() == ItemKind::Calc {
+                        (&self.fmt_value_primary, &self.brushes.caret)
+                    } else {
+                        (&self.fmt_tag, &self.brushes.text_secondary)
+                    };
+                    draw_single_line(
+                        &self.dwrite_factory,
+                        dc,
+                        &tag_text,
+                        tag_fmt,
+                        tag_brush,
+                        RectF::from_xywh(row.right - 90.0, tag_y, 78.0, 20.0),
+                    )?;
+                }
             }
 
             // 结果多于单屏可视行数时，在右侧边缘绘制 3px 极简半透明滚动指示条
@@ -1267,20 +1364,20 @@ impl LiquidGlassRenderer {
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
 
-            let footer = RectF::new(
-                cap.left + 20.0,
-                cap.bottom - 26.0,
-                cap.right - 20.0,
-                cap.bottom - 6.0,
-            );
-            draw_single_line(
-                &self.dwrite_factory,
-                dc,
-                "Enter 复制全文 · Esc 返回",
-                &self.fmt_subtitle,
-                &self.brushes.text_secondary,
-                footer,
-            )?;
+            // 内嵌预览去掉常驻底部提示条；按住 Ctrl/Alt 时渐进浮现极简键帽
+            let keycap_alpha = state.springs.keycap_opacity.value.clamp(0.0, 1.0);
+            if keycap_alpha > 0.02 {
+                draw_keycap_group(
+                    &self.dwrite_factory,
+                    dc,
+                    &self.fmt_keycap,
+                    &self.theme,
+                    cap.right - 16.0,
+                    cap.bottom - 28.0,
+                    &["↵ 复制", "Esc 返回"],
+                    keycap_alpha,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1896,6 +1993,344 @@ unsafe fn draw_single_line(
         );
     }
     Ok(())
+}
+
+/// 绘制支持关键词匹配高亮的单行文本（利用 DirectWrite 局部 DrawingEffect + SemiBold 零额外布局开销）
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_highlighted_single_line(
+    factory: &IDWriteFactory,
+    dc: &ID2D1DeviceContext,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    base_brush: &ID2D1SolidColorBrush,
+    accent_brush: &ID2D1SolidColorBrush,
+    ranges: &[(u32, u32)],
+    rect: RectF,
+) -> ZephResult<()> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: 调用方已保证 factory、dc、fmt、brush 均为有效 COM 对象且 dc 处于 BeginDraw 周期内。
+    unsafe {
+        let layout = factory.CreateTextLayout(&wide, fmt, rect.width(), rect.height())?;
+        for &(start, length) in ranges {
+            if length > 0 && (start + length) as usize <= wide.len() {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length,
+                };
+                let _ = layout.SetDrawingEffect(accent_brush, range);
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+            }
+        }
+        dc.DrawTextLayout(
+            Vector2 {
+                x: rect.left,
+                y: rect.top,
+            },
+            &layout,
+            base_brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+    Ok(())
+}
+
+/// 在右侧右对齐绘制一组渐进式半透明键帽（如 `↵ 打开`、`Tab 动作`）
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_keycap_group(
+    factory: &IDWriteFactory,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    theme: &GlassTheme,
+    right_edge: f32,
+    top: f32,
+    labels: &[&str],
+    alpha: f32,
+) -> ZephResult<()> {
+    let mut cursor_right = right_edge;
+    let cap_h = 20.0;
+    let gap = 5.0;
+
+    // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且所有 COM 对象归属同一线程。
+    unsafe {
+        let bg = create_solid_brush(dc, theme.keycap_bg.with_alpha_mul(alpha))?;
+        let border = create_solid_brush(dc, theme.keycap_border.with_alpha_mul(alpha))?;
+        let fg = create_solid_brush(dc, theme.text_secondary.with_alpha_mul(alpha))?;
+        for &label in labels.iter().rev() {
+            let est_w = (label.chars().count() as f32 * 10.5 + 14.0).clamp(44.0, 84.0);
+            let rect = RectF::from_xywh(cursor_right - est_w, top, est_w, cap_h);
+            let rr = to_rounded_rect(rect, 6.0);
+            dc.FillRoundedRectangle(&rr, &bg);
+            dc.DrawRoundedRectangle(&rr, &border, 0.8, None);
+            draw_single_line(factory, dc, label, fmt, &fg, rect)?;
+            cursor_right = rect.left - gap;
+        }
+    }
+    Ok(())
+}
+
+/// 在 24×24 槽内绘制 1.4px 极简 D2D 纯矢量语义图标（零位图内存开销，清晰区分 9 类条目）
+unsafe fn draw_item_kind_icon(
+    dc: &ID2D1DeviceContext,
+    rect: RectF,
+    kind: ItemKind,
+    bg_brush: &ID2D1SolidColorBrush,
+    stroke_brush: &ID2D1SolidColorBrush,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    // SAFETY: 调用方已保证 dc 处于有效的 BeginDraw 会话且所有画刷归属同一 D2D 设备。
+    unsafe {
+        dc.FillRoundedRectangle(&to_rounded_rect(rect, 7.0), bg_brush);
+        match kind {
+            ItemKind::App => {
+                // 极简四格微应用方框
+                let box_r = RectF::from_xywh(cx - 4.8, cy - 4.8, 9.6, 9.6);
+                dc.DrawRoundedRectangle(&to_rounded_rect(box_r, 2.4), stroke_brush, 1.35, None);
+                dc.DrawLine(
+                    Vector2 { x: cx, y: cy - 4.4 },
+                    Vector2 { x: cx, y: cy + 4.4 },
+                    stroke_brush,
+                    1.0,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { x: cx - 4.4, y: cy },
+                    Vector2 { x: cx + 4.4, y: cy },
+                    stroke_brush,
+                    1.0,
+                    None,
+                );
+            }
+            ItemKind::File => {
+                // 极简文档轮廓 + 两条内容横线
+                let doc = RectF::from_xywh(cx - 4.2, cy - 5.2, 8.4, 10.4);
+                dc.DrawRoundedRectangle(&to_rounded_rect(doc, 1.6), stroke_brush, 1.3, None);
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 2.2,
+                        y: cy - 1.2,
+                    },
+                    Vector2 {
+                        x: cx + 2.2,
+                        y: cy - 1.2,
+                    },
+                    stroke_brush,
+                    1.1,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 2.2,
+                        y: cy + 1.8,
+                    },
+                    Vector2 {
+                        x: cx + 1.2,
+                        y: cy + 1.8,
+                    },
+                    stroke_brush,
+                    1.1,
+                    None,
+                );
+            }
+            ItemKind::Folder => {
+                // 极简文件夹轮廓 + 顶部小耳标
+                let body = RectF::from_xywh(cx - 5.2, cy - 2.8, 10.4, 7.4);
+                dc.DrawRoundedRectangle(&to_rounded_rect(body, 1.8), stroke_brush, 1.35, None);
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.4,
+                        y: cy - 4.6,
+                    },
+                    Vector2 {
+                        x: cx - 0.6,
+                        y: cy - 4.6,
+                    },
+                    stroke_brush,
+                    1.4,
+                    None,
+                );
+            }
+            ItemKind::Calc => {
+                // 极简 `=` 符号
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.2,
+                        y: cy - 2.0,
+                    },
+                    Vector2 {
+                        x: cx + 4.2,
+                        y: cy - 2.0,
+                    },
+                    stroke_brush,
+                    1.5,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.2,
+                        y: cy + 2.0,
+                    },
+                    Vector2 {
+                        x: cx + 4.2,
+                        y: cy + 2.0,
+                    },
+                    stroke_brush,
+                    1.5,
+                    None,
+                );
+            }
+            ItemKind::Translate => {
+                // 极简互译双向折线
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.6,
+                        y: cy - 2.2,
+                    },
+                    Vector2 {
+                        x: cx + 4.6,
+                        y: cy - 2.2,
+                    },
+                    stroke_brush,
+                    1.35,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx + 2.0,
+                        y: cy - 4.6,
+                    },
+                    Vector2 {
+                        x: cx + 4.6,
+                        y: cy - 2.2,
+                    },
+                    stroke_brush,
+                    1.35,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx + 4.6,
+                        y: cy + 2.2,
+                    },
+                    Vector2 {
+                        x: cx - 4.6,
+                        y: cy + 2.2,
+                    },
+                    stroke_brush,
+                    1.35,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 2.0,
+                        y: cy + 4.6,
+                    },
+                    Vector2 {
+                        x: cx - 4.6,
+                        y: cy + 2.2,
+                    },
+                    stroke_brush,
+                    1.35,
+                    None,
+                );
+            }
+            ItemKind::Clipboard => {
+                // 极简剪贴板夹板轮廓
+                let board = RectF::from_xywh(cx - 4.4, cy - 4.6, 8.8, 9.8);
+                dc.DrawRoundedRectangle(&to_rounded_rect(board, 1.8), stroke_brush, 1.3, None);
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 2.0,
+                        y: cy - 5.2,
+                    },
+                    Vector2 {
+                        x: cx + 2.0,
+                        y: cy - 5.2,
+                    },
+                    stroke_brush,
+                    1.6,
+                    None,
+                );
+            }
+            ItemKind::Note => {
+                // 极简速记三条横线
+                for dy in [-3.2, 0.0, 3.2] {
+                    let right_x = if dy > 1.0 { cx + 1.8 } else { cx + 4.4 };
+                    dc.DrawLine(
+                        Vector2 {
+                            x: cx - 4.4,
+                            y: cy + dy,
+                        },
+                        Vector2 {
+                            x: right_x,
+                            y: cy + dy,
+                        },
+                        stroke_brush,
+                        1.35,
+                        None,
+                    );
+                }
+            }
+            ItemKind::Settings => {
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: cx, y: cy },
+                        radiusX: 4.4,
+                        radiusY: 4.4,
+                    },
+                    stroke_brush,
+                    1.4,
+                    None,
+                );
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: cx, y: cy },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    },
+                    stroke_brush,
+                    1.2,
+                    None,
+                );
+            }
+            ItemKind::Command => {
+                // 极简终端 `>_`
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.4,
+                        y: cy - 2.8,
+                    },
+                    Vector2 { x: cx - 1.2, y: cy },
+                    stroke_brush,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx - 4.4,
+                        y: cy + 2.8,
+                    },
+                    Vector2 { x: cx - 1.2, y: cy },
+                    stroke_brush,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        x: cx + 0.6,
+                        y: cy + 2.6,
+                    },
+                    Vector2 {
+                        x: cx + 4.4,
+                        y: cy + 2.6,
+                    },
+                    stroke_brush,
+                    1.4,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 fn hit_test_x(layout: &IDWriteTextLayout, utf16_pos: u32) -> Option<f32> {

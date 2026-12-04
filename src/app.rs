@@ -18,9 +18,9 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
-    VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_A, VK_BACK, VK_C, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -28,9 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
     TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
     WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
+
+/// Win32 标准鼠标移出窗口客户区消息（与 `TrackMouseEvent(TME_LEAVE)` 配对）
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::core::apps::{AppEntry, launch_app, open_path, reveal_in_explorer, scan_installed_apps};
 use crate::core::calc::RateTable;
@@ -91,7 +94,7 @@ use crate::storage::config::{AppConfig, ConfigStore, CustomCommandConfig};
 use crate::storage::db::{ClipKind, ClipRecord, StorageDb, now_unix_secs};
 use crate::storage::paths::{AppPaths, BootstrapConfig, migrate_directory, write_bootstrap_atomic};
 use crate::ui::layout::{
-    compute_frame_layout, compute_settings_header_layout, compute_settings_row_rects,
+    compute_frame_layout_ex, compute_settings_header_layout, compute_settings_row_rects,
     hit_test_capsule,
 };
 use crate::ui::settings::{
@@ -115,6 +118,8 @@ const TIMER_COUNTDOWN_TICK: usize = 6;
 const TIMER_AUTO_UPDATE_DELAY: usize = 7;
 /// 定时器 ID：全局空态动态语义占位符 4.5s 温和轮播（键入首字或隐藏即刻销毁，静默期 0% CPU）
 const TIMER_PLACEHOLDER_CYCLE: usize = 8;
+/// 定时器 ID：按住 Ctrl/Alt 满 300ms 显现渐进式键帽（松开/组合键消耗/隐藏立即销毁，0% 静默 CPU）
+const TIMER_KEYCAP_HOLD: usize = 9;
 
 /// 自定义消息：Search Worker 异步检索完成
 const WM_APP_SEARCH_DONE: u32 = 0x8000 + 0x30;
@@ -264,6 +269,8 @@ struct AppContext {
     suppress_blur_hide: bool,
     /// 记录 Win32 主窗口当前是否处于真实可见态，防止状态机先置 Hidden 导致跳过 `ShowWindow(SW_HIDE)`
     window_shown: bool,
+    /// 是否已注册一次 `TrackMouseEvent(TME_LEAVE)` 跟踪光标离开（零轮询）
+    tracking_mouse_leave: bool,
     tz_offset_secs: i64,
     active_timers: Vec<ActiveTimer>,
     next_timer_id: u64,
@@ -319,6 +326,7 @@ impl AppContext {
             pending_translate_query: None,
             suppress_blur_hide: false,
             window_shown: false,
+            tracking_mouse_leave: false,
             tz_offset_secs: local_utc_offset_secs(),
             active_timers: Vec::new(),
             next_timer_id: 1,
@@ -488,6 +496,8 @@ impl AppContext {
         self.stop_anim_timer();
         self.kill_timer(TIMER_CARET);
         self.kill_timer(TIMER_PLACEHOLDER_CYCLE);
+        self.kill_timer(TIMER_KEYCAP_HOLD);
+        self.tracking_mouse_leave = false;
         hide_window(self.hwnd);
         self.sync_pill_idle_visibility();
         self.set_timer(TIMER_IDLE_TRIM, 3000);
@@ -1910,13 +1920,16 @@ impl AppContext {
         } else {
             self.state.results.len()
         };
-        let layout = compute_frame_layout(
+        let (sel_vis_idx, sel_has_sub) = self.state.selected_vis_row_info();
+        let layout = compute_frame_layout_ex(
             self.state.springs.width.value,
             self.state.springs.height.value,
             self.state.springs.corner_radius.value,
             visible_rows,
             show_submenu,
             self.state.prefix_label(),
+            sel_vis_idx,
+            sel_has_sub,
         );
 
         if !hit_test_capsule(layout.capsule, layout.corner_radius, lx, ly) {
@@ -1987,6 +2000,98 @@ impl AppContext {
         }
     }
 
+    fn on_mouse_move(&mut self, phys_x: i32, phys_y: i32) {
+        if !self.state.is_visible() {
+            return;
+        }
+        if !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: 注册一次性鼠标离开窗口事件，绝不产生轮询开销。
+            unsafe {
+                let _ = TrackMouseEvent(&raw mut tme);
+            }
+            self.tracking_mouse_leave = true;
+        }
+
+        let scale = self.dpi as f32 / 96.0;
+        let lx = phys_x as f32 / scale;
+        let ly = phys_y as f32 / scale;
+
+        let hovered = if self.state.mode == IslandMode::Settings {
+            let layout = compute_frame_layout_ex(
+                self.state.springs.width.value,
+                self.state.springs.height.value,
+                self.state.springs.corner_radius.value,
+                0,
+                false,
+                None,
+                None,
+                false,
+            );
+            let (_, vis) = self.state.settings.visible_window();
+            let rects = compute_settings_row_rects(layout.capsule, vis.len());
+            rects.iter().position(|r| r.contains(lx, ly))
+        } else if matches!(
+            self.state.mode,
+            IslandMode::ExpandedList | IslandMode::SubMenu
+        ) {
+            let (sel_vis_idx, sel_has_sub) = self.state.selected_vis_row_info();
+            let layout = compute_frame_layout_ex(
+                self.state.springs.width.value,
+                self.state.springs.height.value,
+                self.state.springs.corner_radius.value,
+                self.state.results.len(),
+                self.state.mode == IslandMode::SubMenu,
+                self.state.prefix_label(),
+                sel_vis_idx,
+                sel_has_sub,
+            );
+            let (_, vis) = self.state.visible_results_window();
+            layout
+                .row_rects
+                .iter()
+                .take(vis.len())
+                .position(|r| r.contains(lx, ly))
+        } else {
+            None
+        };
+
+        if self.state.set_hovered_row(hovered) {
+            self.start_anim_timer();
+            self.render_now();
+        }
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.tracking_mouse_leave = false;
+        if self.state.set_hovered_row(None) {
+            self.start_anim_timer();
+            self.render_now();
+        }
+    }
+
+    fn cancel_modifier_keycap_hold(&mut self) {
+        self.kill_timer(TIMER_KEYCAP_HOLD);
+        if self.state.on_modifier_released() {
+            self.start_anim_timer();
+            self.render_now();
+        }
+    }
+
+    fn on_keyup(&mut self, vk: u16) {
+        if vk == VK_CONTROL.0 || vk == VK_MENU.0 {
+            let still_down = is_key_down(VK_CONTROL.0 as i32) || is_key_down(VK_MENU.0 as i32);
+            if !still_down {
+                self.cancel_modifier_keycap_hold();
+            }
+        }
+    }
+
     fn on_keydown(&mut self, vk: u16) {
         if !self.state.is_visible() {
             return;
@@ -1998,6 +2103,17 @@ impl AppContext {
         {
             self.finish_record_hotkey(target, vk);
             return;
+        }
+
+        // 旁路监听 Ctrl/Alt 修饰键 300ms 长按以显现渐进式键帽，绝不拦截任何组合快捷键
+        if vk == VK_CONTROL.0 || vk == VK_MENU.0 {
+            if !self.state.keycap_hold_pending && !self.state.modifier_keycaps_active {
+                self.state.keycap_hold_pending = true;
+                self.set_timer(TIMER_KEYCAP_HOLD, 300);
+            }
+            return;
+        } else if self.state.keycap_hold_pending || self.state.modifier_keycaps_active {
+            self.cancel_modifier_keycap_hold();
         }
 
         let shift = is_key_down(VK_SHIFT.0 as i32);
@@ -2453,7 +2569,10 @@ pub fn run() -> ZephResult<()> {
                     search_db = StorageDb::open(&search_db_path).ok();
                 }
                 let frecency = if req.query.trim().is_empty() {
-                    std::collections::HashMap::new()
+                    search_db
+                        .as_ref()
+                        .map(|db_conn| db_conn.load_global_frecency_scores(req.now_ts))
+                        .unwrap_or_default()
                 } else {
                     search_db
                         .as_ref()
@@ -2745,12 +2864,16 @@ unsafe extern "system" fn main_wnd_proc(
             | WM_TIMER
             | WM_KEYDOWN
             | WM_SYSKEYDOWN
+            | WM_KEYUP
+            | WM_SYSKEYUP
             | WM_CHAR
             | WM_IME_STARTCOMPOSITION
             | WM_IME_COMPOSITION
             | WM_IME_ENDCOMPOSITION
             | WM_LBUTTONDOWN
             | WM_RBUTTONDOWN
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
             | WM_MOUSEWHEEL
             | WM_DPICHANGED
     );
@@ -2891,12 +3014,27 @@ unsafe extern "system" fn main_wnd_proc(
                         ctx.kill_timer(TIMER_PLACEHOLDER_CYCLE);
                     }
                 }
+                TIMER_KEYCAP_HOLD => {
+                    ctx.kill_timer(TIMER_KEYCAP_HOLD);
+                    if (is_key_down(VK_CONTROL.0 as i32) || is_key_down(VK_MENU.0 as i32))
+                        && ctx.state.on_modifier_hold_elapsed()
+                    {
+                        ctx.start_anim_timer();
+                        ctx.render_now();
+                    } else {
+                        ctx.state.keycap_hold_pending = false;
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             ctx.on_keydown((wparam.0 & 0xFFFF) as u16);
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            ctx.on_keyup((wparam.0 & 0xFFFF) as u16);
             LRESULT(0)
         }
         WM_CHAR => {
@@ -2934,6 +3072,15 @@ unsafe extern "system" fn main_wnd_proc(
         WM_RBUTTONDOWN => {
             let (x, y) = unpack_lparam_xy(lparam);
             ctx.on_mouse_click(x, y, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_lparam_xy(lparam);
+            ctx.on_mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            ctx.on_mouse_leave();
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

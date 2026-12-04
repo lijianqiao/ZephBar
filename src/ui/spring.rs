@@ -127,7 +127,6 @@ impl IslandSprings {
         self.mode_slider_x.snap(x);
     }
 
-    #[allow(dead_code)]
     pub fn snap_selection(&mut self, y: f32, h: f32) {
         self.sel_y.snap(y);
         self.sel_h.snap(h);

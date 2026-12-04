@@ -12,7 +12,8 @@ use crate::core::router::{
 use crate::ui::input::TextInputState;
 use crate::ui::layout::{
     CAPSULE_EXPANDED_WIDTH, CORNER_RADIUS_BAR, HEADER_TOTAL_HEIGHT, MAX_VISIBLE_ROWS,
-    compute_target_capsule, compute_target_preview, compute_target_settings, mode_tab_rel_x,
+    compute_target_capsule_ex, compute_target_preview, compute_target_settings, mode_tab_rel_x,
+    selected_row_target_yh,
 };
 use crate::ui::settings::{SettingsAction, SettingsSnapshot, SettingsState};
 use crate::ui::spring::IslandSprings;
@@ -95,6 +96,12 @@ pub struct IslandState {
     pub fullscreen_suppressed: bool,
     /// 全局空态动态语义占位符轮播索引
     pub placeholder_index: usize,
+    /// 当前鼠标悬停的可视行下标（仅列表/设置模式生效）
+    pub hovered_vis_row: Option<usize>,
+    /// 用户长按 Ctrl/Alt 超过 300ms 激活渐进式键帽提示
+    pub modifier_keycaps_active: bool,
+    /// 是否正在等待 300ms 修饰键定时触发（防重复键盘自动连发重置计时器）
+    pub keycap_hold_pending: bool,
 }
 
 impl Default for IslandState {
@@ -124,6 +131,76 @@ impl IslandState {
             dnd_enabled: true,
             fullscreen_suppressed: false,
             placeholder_index: 0,
+            hovered_vis_row: None,
+            modifier_keycaps_active: false,
+            keycap_hold_pending: false,
+        }
+    }
+
+    /// 渐进式键帽是否应处于可见态（长按 Ctrl/Alt 满 300ms 或鼠标悬停某行）
+    pub fn should_show_keycaps(&self) -> bool {
+        self.modifier_keycaps_active || self.hovered_vis_row.is_some()
+    }
+
+    /// 当前可视窗口内选中行的相对下标以及该行是否有次级元数据可展开
+    pub fn selected_vis_row_info(&self) -> (Option<usize>, bool) {
+        if self.results.is_empty() {
+            return (None, false);
+        }
+        let vis_idx = self.selected_index.saturating_sub(self.scroll_offset);
+        let has_sub = self
+            .results
+            .get(self.selected_index)
+            .is_some_and(SearchItem::has_expandable_subtitle);
+        (Some(vis_idx.min(MAX_VISIBLE_ROWS - 1)), has_sub)
+    }
+
+    /// 更新鼠标悬停可视行；仅在悬停行变化时更新键帽透明度目标并返回 true
+    pub fn set_hovered_row(&mut self, row: Option<usize>) -> bool {
+        if self.hovered_vis_row == row {
+            return false;
+        }
+        self.hovered_vis_row = row;
+        self.sync_keycap_spring();
+        true
+    }
+
+    /// 长按 Ctrl/Alt 满 300ms 触发键帽淡入
+    pub fn on_modifier_hold_elapsed(&mut self) -> bool {
+        self.keycap_hold_pending = false;
+        if !self.is_visible() || self.modifier_keycaps_active {
+            return false;
+        }
+        self.modifier_keycaps_active = true;
+        self.sync_keycap_spring();
+        true
+    }
+
+    /// 松开 Ctrl/Alt 或组合键消费后立即收回修饰键键帽
+    pub fn on_modifier_released(&mut self) -> bool {
+        let was_active = self.modifier_keycaps_active;
+        self.keycap_hold_pending = false;
+        self.modifier_keycaps_active = false;
+        if was_active {
+            self.sync_keycap_spring();
+        }
+        was_active
+    }
+
+    fn sync_keycap_spring(&mut self) {
+        let target = if self.should_show_keycaps() { 1.0 } else { 0.0 };
+        self.springs.keycap_opacity.set_target(target);
+    }
+
+    fn sync_selection_spring(&mut self, snap: bool) {
+        if let (Some(vis_idx), has_sub) = self.selected_vis_row_info() {
+            let (y, h) = selected_row_target_yh(vis_idx, has_sub);
+            if snap {
+                self.springs.snap_selection(y, h);
+            } else {
+                self.springs.sel_y.set_target(y);
+                self.springs.sel_h.set_target(h);
+            }
         }
     }
 
@@ -208,6 +285,9 @@ impl IslandState {
         self.settings_return_to_search = false;
         self.generation = self.generation.wrapping_add(1);
         self.placeholder_index = 0;
+        self.hovered_vis_row = None;
+        self.modifier_keycaps_active = false;
+        self.keycap_hold_pending = false;
         self.mode = IslandMode::ExpandedBar;
         self.springs.snap_all(200.0, 34.0, 17.0, 0.0);
         self.springs.snap_mode_slider(mode_tab_rel_x(0));
@@ -335,6 +415,9 @@ impl IslandState {
         self.settings.recording_hotkey = None;
         self.settings_return_to_search = false;
         self.generation = self.generation.wrapping_add(1);
+        self.hovered_vis_row = None;
+        self.modifier_keycaps_active = false;
+        self.keycap_hold_pending = false;
         self.springs.snap_all(180.0, 34.0, 17.0, 0.0);
     }
 
@@ -398,7 +481,9 @@ impl IslandState {
         {
             return false;
         }
+        let was_bar = self.mode == IslandMode::ExpandedBar;
         self.results = items;
+        self.hovered_vis_row = None;
         if self.results.is_empty() {
             self.selected_index = 0;
             self.scroll_offset = 0;
@@ -413,6 +498,7 @@ impl IslandState {
             }
         }
         self.selected_action = 0;
+        self.sync_selection_spring(was_bar);
         self.sync_spring_targets();
         true
     }
@@ -431,6 +517,8 @@ impl IslandState {
                     self.selected_index - 1
                 };
                 self.sync_result_scroll();
+                self.sync_selection_spring(false);
+                self.sync_spring_targets();
                 UiEffect::Redraw
             }
             IslandMode::SubMenu if !self.active_sub_actions().is_empty() => {
@@ -456,6 +544,8 @@ impl IslandState {
             IslandMode::ExpandedList if !self.results.is_empty() => {
                 self.selected_index = (self.selected_index + 1) % self.results.len();
                 self.sync_result_scroll();
+                self.sync_selection_spring(false);
+                self.sync_spring_targets();
                 UiEffect::Redraw
             }
             IslandMode::SubMenu if !self.active_sub_actions().is_empty() => {
@@ -494,6 +584,8 @@ impl IslandState {
                 }
                 self.sync_result_scroll();
                 if self.selected_index != prev_sel || self.scroll_offset != prev_off {
+                    self.sync_selection_spring(false);
+                    self.sync_spring_targets();
                     UiEffect::Redraw
                 } else {
                     UiEffect::None
@@ -552,6 +644,8 @@ impl IslandState {
                 }
 
                 if self.selected_index != prev_sel || self.scroll_offset != prev_off {
+                    self.sync_selection_spring(false);
+                    self.sync_spring_targets();
                     UiEffect::Redraw
                 } else {
                     UiEffect::None
@@ -830,14 +924,17 @@ impl IslandState {
     }
 
     fn sync_spring_targets(&mut self) {
+        let (_, sel_has_sub) = self.selected_vis_row_info();
         let target = match self.mode {
             IslandMode::Hidden => {
                 self.springs.set_targets(180.0, 34.0, 17.0, 0.0);
                 return;
             }
-            IslandMode::ExpandedBar => compute_target_capsule(0, false),
-            IslandMode::ExpandedList => compute_target_capsule(self.results.len(), false),
-            IslandMode::SubMenu => compute_target_capsule(self.results.len(), true),
+            IslandMode::ExpandedBar => compute_target_capsule_ex(0, false, false),
+            IslandMode::ExpandedList => {
+                compute_target_capsule_ex(self.results.len(), false, sel_has_sub)
+            }
+            IslandMode::SubMenu => compute_target_capsule_ex(self.results.len(), true, sel_has_sub),
             IslandMode::InlinePreview => compute_target_preview(),
             IslandMode::Settings => compute_target_settings(),
         };
@@ -1078,5 +1175,35 @@ mod tests {
         let _ = state.on_query_changed();
         assert_eq!(state.search_mode, SearchMode::Commands);
         assert_eq!(state.springs.mode_slider_x.target, mode_tab_rel_x(3));
+    }
+
+    #[test]
+    fn progressive_keycap_hold_and_hover_state_machine() {
+        let mut state = IslandState::new();
+        state.open();
+        assert!(!state.should_show_keycaps());
+        assert_eq!(state.springs.keycap_opacity.target, 0.0);
+
+        // 长按 Ctrl/Alt 满 300ms 触发键帽淡入
+        state.keycap_hold_pending = true;
+        assert!(state.on_modifier_hold_elapsed());
+        assert!(state.should_show_keycaps());
+        assert_eq!(state.springs.keycap_opacity.target, 1.0);
+
+        // 松开修饰键后自动收回
+        assert!(state.on_modifier_released());
+        assert!(!state.should_show_keycaps());
+        assert_eq!(state.springs.keycap_opacity.target, 0.0);
+
+        // 鼠标悬停某行显现键帽，重复传同行不触发多余重绘，移出自动收回
+        assert!(state.set_hovered_row(Some(1)));
+        assert!(!state.set_hovered_row(Some(1)));
+        assert!(state.should_show_keycaps());
+        assert_eq!(state.springs.keycap_opacity.target, 1.0);
+
+        // 隐藏窗口强制清零悬停与键帽状态
+        state.hide();
+        assert!(!state.should_show_keycaps());
+        assert_eq!(state.hovered_vis_row, None);
     }
 }

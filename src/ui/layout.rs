@@ -25,7 +25,13 @@ pub const MODE_PILL_WIDTH: f32 = 58.0;
 pub const MODE_PILL_HEIGHT: f32 = 24.0;
 pub const MODE_PILL_GAP: f32 = 4.0;
 pub const MODE_RAIL_PAD: f32 = 3.0;
-/// 单条候选行高度（将在 Phase C 进一步升级为非选中 40 / 选中 56 变高模型）
+/// 候选列表非选中紧凑单行高度（高信噪比：仅图标 + 主标题 + 右侧轻标签/核心值）
+pub const LIST_ROW_COMPACT_HEIGHT: f32 = 40.0;
+/// 候选列表当前选中展开行高度（卡片内展开次级元数据如路径/体积/汇率日期）
+pub const LIST_ROW_SELECTED_HEIGHT: f32 = 56.0;
+/// 候选列表当前选中行无副标题时的微展开高度
+pub const LIST_ROW_SELECTED_NO_SUB_HEIGHT: f32 = 44.0;
+/// 设置页单行高度
 pub const LIST_ROW_HEIGHT: f32 = 50.0;
 /// 列表上下内边距
 pub const LIST_PADDING_Y: f32 = 8.0;
@@ -128,8 +134,18 @@ pub const fn mode_tab_rel_x(idx: usize) -> f32 {
     MODE_RAIL_PAD + idx as f32 * (MODE_PILL_WIDTH + MODE_PILL_GAP)
 }
 
-/// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸
+/// 根据可见候选数与是否展开二级动作，计算灵动岛目标尺寸（默认选中行带副标题展开）
+#[cfg(test)]
 pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> CapsuleTarget {
+    compute_target_capsule_ex(visible_rows, show_submenu, true)
+}
+
+/// 变高列表版本：仅当前选中行展开至 56 DIP（无副标题 44 DIP），其余非选中行保持 40 DIP 紧凑单行
+pub fn compute_target_capsule_ex(
+    visible_rows: usize,
+    show_submenu: bool,
+    selected_has_subtitle: bool,
+) -> CapsuleTarget {
     let clamped_rows = visible_rows.min(MAX_VISIBLE_ROWS);
     if clamped_rows == 0 {
         return CapsuleTarget {
@@ -139,7 +155,13 @@ pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> Capsul
         };
     }
 
-    let list_height = clamped_rows as f32 * LIST_ROW_HEIGHT + LIST_PADDING_Y * 2.0;
+    let sel_h = if selected_has_subtitle {
+        LIST_ROW_SELECTED_HEIGHT
+    } else {
+        LIST_ROW_SELECTED_NO_SUB_HEIGHT
+    };
+    let list_height =
+        (clamped_rows - 1) as f32 * LIST_ROW_COMPACT_HEIGHT + sel_h + LIST_PADDING_Y * 2.0;
     let submenu_extra = if show_submenu { SUBMENU_HEIGHT } else { 0.0 };
     let max_capsule_height = WINDOW_LOGICAL_HEIGHT - CAPSULE_TOP_MARGIN - 16.0;
 
@@ -148,6 +170,82 @@ pub fn compute_target_capsule(visible_rows: usize, show_submenu: bool) -> Capsul
         height: (HEADER_TOTAL_HEIGHT + list_height + submenu_extra).min(max_capsule_height),
         corner_radius: CORNER_RADIUS_EXPANDED,
     }
+}
+
+/// 计算当前选中行相对于列表起点（`capsule.top + HEADER_TOTAL_HEIGHT + LIST_PADDING_Y`）的目标 `(rel_y, height)`
+pub const fn selected_row_target_yh(
+    selected_vis_idx: usize,
+    selected_has_subtitle: bool,
+) -> (f32, f32) {
+    let rel_y = selected_vis_idx as f32 * LIST_ROW_COMPACT_HEIGHT;
+    let h = if selected_has_subtitle {
+        LIST_ROW_SELECTED_HEIGHT
+    } else {
+        LIST_ROW_SELECTED_NO_SUB_HEIGHT
+    };
+    (rel_y, h)
+}
+
+/// 计算查询词在候选标题中命中的 UTF-16 `(start, length)` 高亮区间（优先连续子串，次选模糊子序列）
+pub fn compute_highlight_ranges_utf16(title: &str, query: &str) -> Vec<(u32, u32)> {
+    let q = query.trim();
+    if q.is_empty() || title.is_empty() {
+        return Vec::new();
+    }
+    // 跳过纯前缀或结构化操作符 token，提取首个有效关键词片段
+    let effective = q
+        .trim_start_matches(['/', '!', '(', '<', '"'])
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ')' | '>'))
+        .find(|tok| !tok.is_empty() && !tok.contains(':'))
+        .unwrap_or("")
+        .trim_matches(['*', '?', '"']);
+    if effective.is_empty() {
+        return Vec::new();
+    }
+
+    let title_chars: Vec<(u32, u32, char)> = {
+        let mut out = Vec::new();
+        let mut u16_pos = 0u32;
+        for ch in title.chars() {
+            let len16 = ch.len_utf16() as u32;
+            out.push((u16_pos, len16, ch.to_ascii_lowercase()));
+            u16_pos += len16;
+        }
+        out
+    };
+    let needle: Vec<char> = effective.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if needle.is_empty() || needle.len() > title_chars.len() {
+        return Vec::new();
+    }
+
+    // 1. 优先精确连续子串匹配
+    for i in 0..=title_chars.len() - needle.len() {
+        if (0..needle.len()).all(|j| title_chars[i + j].2 == needle[j]) {
+            let start = title_chars[i].0;
+            let last = title_chars[i + needle.len() - 1];
+            return vec![(start, (last.0 + last.1) - start)];
+        }
+    }
+
+    // 2. 次选有序子序列匹配并合并相邻区间
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut ni = 0usize;
+    for &(u16_pos, len16, ch) in &title_chars {
+        if ch == needle[ni] {
+            if let Some(last) = ranges.last_mut()
+                && last.0 + last.1 == u16_pos
+            {
+                last.1 += len16;
+            } else {
+                ranges.push((u16_pos, len16));
+            }
+            ni += 1;
+            if ni == needle.len() {
+                return ranges;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// 计算内嵌多行输出预览面板的目标尺寸
@@ -229,7 +327,8 @@ pub fn compute_settings_row_rects(capsule: RectF, visible_count: usize) -> Vec<R
     rects
 }
 
-/// 根据当前弹簧插值出的宽高圆角，计算各 UI 区域矩形
+/// 根据当前弹簧插值出的宽高圆角，计算各 UI 区域矩形（默认选中第 0 行带副标题）
+#[cfg(test)]
 pub fn compute_frame_layout(
     capsule_width: f32,
     capsule_height: f32,
@@ -237,6 +336,30 @@ pub fn compute_frame_layout(
     visible_rows: usize,
     show_submenu: bool,
     prefix_label: Option<&str>,
+) -> IslandLayout {
+    compute_frame_layout_ex(
+        capsule_width,
+        capsule_height,
+        corner_radius,
+        visible_rows,
+        show_submenu,
+        prefix_label,
+        (visible_rows > 0).then_some(0),
+        true,
+    )
+}
+
+/// 变高列表完整布局计算：仅 `selected_vis_idx` 展开至 `56 DIP`（无副标题 `44 DIP`），其余行保持 `40 DIP` 单行
+#[allow(clippy::too_many_arguments)]
+pub fn compute_frame_layout_ex(
+    capsule_width: f32,
+    capsule_height: f32,
+    corner_radius: f32,
+    visible_rows: usize,
+    show_submenu: bool,
+    prefix_label: Option<&str>,
+    selected_vis_idx: Option<usize>,
+    selected_has_subtitle: bool,
 ) -> IslandLayout {
     let left = (WINDOW_LOGICAL_WIDTH - capsule_width) * 0.5;
     let capsule = RectF::from_xywh(left, CAPSULE_TOP_MARGIN, capsule_width, capsule_height);
@@ -305,14 +428,24 @@ pub fn compute_frame_layout(
     let mut row_rects = Vec::with_capacity(if has_list { clamped_rows } else { 0 });
     if has_list {
         let mut cursor_y = capsule.top + HEADER_TOTAL_HEIGHT + LIST_PADDING_Y;
-        for _ in 0..clamped_rows {
+        let sel_h = if selected_has_subtitle {
+            LIST_ROW_SELECTED_HEIGHT
+        } else {
+            LIST_ROW_SELECTED_NO_SUB_HEIGHT
+        };
+        for idx in 0..clamped_rows {
+            let row_h = if selected_vis_idx == Some(idx) {
+                sel_h
+            } else {
+                LIST_ROW_COMPACT_HEIGHT
+            };
             row_rects.push(RectF::new(
                 capsule.left + 10.0,
                 cursor_y,
                 capsule.right - 10.0,
-                cursor_y + LIST_ROW_HEIGHT,
+                cursor_y + row_h,
             ));
-            cursor_y += LIST_ROW_HEIGHT;
+            cursor_y += row_h;
         }
     }
 
@@ -440,5 +573,46 @@ mod tests {
             );
             assert!(with_badge.search_text_rect.width() > 350.0);
         }
+    }
+
+    #[test]
+    fn variable_row_heights_should_expand_only_selected_row() {
+        let target_with_sub = compute_target_capsule_ex(5, false, true);
+        let expected_h = HEADER_TOTAL_HEIGHT
+            + LIST_PADDING_Y * 2.0
+            + 4.0 * LIST_ROW_COMPACT_HEIGHT
+            + LIST_ROW_SELECTED_HEIGHT;
+        assert_eq!(target_with_sub.height, expected_h);
+
+        let target_no_sub = compute_target_capsule_ex(5, false, false);
+        assert_eq!(
+            target_no_sub.height,
+            expected_h - (LIST_ROW_SELECTED_HEIGHT - LIST_ROW_SELECTED_NO_SUB_HEIGHT)
+        );
+
+        let layout = compute_frame_layout_ex(
+            640.0,
+            target_with_sub.height,
+            20.0,
+            5,
+            false,
+            None,
+            Some(2),
+            true,
+        );
+        assert_eq!(layout.row_rects.len(), 5);
+        for (i, r) in layout.row_rects.iter().enumerate() {
+            if i == 2 {
+                assert_eq!(r.height(), LIST_ROW_SELECTED_HEIGHT);
+            } else {
+                assert_eq!(r.height(), LIST_ROW_COMPACT_HEIGHT);
+            }
+            if i > 0 {
+                assert_eq!(r.top, layout.row_rects[i - 1].bottom);
+            }
+        }
+
+        let hl = compute_highlight_ranges_utf16("年度报告_2026.pdf", "报告");
+        assert_eq!(hl, vec![(2, 2)]);
     }
 }

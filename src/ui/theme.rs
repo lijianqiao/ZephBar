@@ -28,7 +28,6 @@ impl ColorRgba {
     }
 
     /// 保持 RGB 不变，按给定系数缩放透明度（用于渐进式键帽等淡入淡出效果）
-    #[allow(dead_code)]
     pub const fn with_alpha_mul(self, factor: f32) -> Self {
         Self {
             r: self.r,

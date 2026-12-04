@@ -215,6 +215,20 @@ pub enum SubActionKind {
     },
 }
 
+/// 候选条目语义类别（用于左侧 24×24 纯矢量图标差异化绘制，零位图占用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    App,
+    File,
+    Folder,
+    Calc,
+    Translate,
+    Clipboard,
+    Note,
+    Command,
+    Settings,
+}
+
 /// 统一呈现在灵动岛候选列表中的搜索结果
 #[derive(Debug, Clone)]
 pub struct SearchItem {
@@ -227,6 +241,77 @@ pub struct SearchItem {
     pub pinned: bool,
     pub action: ItemAction,
     pub sub_actions: Vec<SubActionItem>,
+}
+
+impl SearchItem {
+    /// 推断候选条目的语义类别（驱动左侧极简矢量图标）
+    pub fn kind(&self) -> ItemKind {
+        match &self.action {
+            ItemAction::LaunchApp(_) => ItemKind::App,
+            ItemAction::OpenFile(_) => {
+                if self.tag == "文件夹" {
+                    ItemKind::Folder
+                } else {
+                    ItemKind::File
+                }
+            }
+            ItemAction::PasteClipboardItem { .. } => ItemKind::Clipboard,
+            ItemAction::AppendNote(_) | ItemAction::OpenQuickNoteFile => ItemKind::Note,
+            ItemAction::TriggerOnlineTranslate { .. } | ItemAction::OcrClipboardImage { .. } => {
+                ItemKind::Translate
+            }
+            ItemAction::OpenSettings => ItemKind::Settings,
+            ItemAction::CopyText(_) => {
+                if self.id.starts_with("calc:") || self.id.starts_with("ts:") {
+                    ItemKind::Calc
+                } else if self.id.starts_with("tr:")
+                    || self.id.starts_with("dict:")
+                    || self.tag.contains("词典")
+                    || self.tag.contains("翻译")
+                {
+                    ItemKind::Translate
+                } else {
+                    ItemKind::Command
+                }
+            }
+            _ => ItemKind::Command,
+        }
+    }
+
+    /// 回车主键动作的 2 字主动语态动词（供渐进式键帽渲染，如 `↵ 打开` / `↵ 复制`）
+    pub fn primary_verb(&self) -> &'static str {
+        match &self.action {
+            ItemAction::LaunchApp(_)
+            | ItemAction::OpenFile(_)
+            | ItemAction::OpenUrl(_)
+            | ItemAction::OpenSettings
+            | ItemAction::OpenUserDataDir
+            | ItemAction::OpenQuickNoteFile => "打开",
+            ItemAction::CopyText(_) => "复制",
+            ItemAction::PasteClipboardItem { .. } => "粘贴",
+            ItemAction::AppendNote(_) => "写入",
+            ItemAction::RunScript { .. }
+            | ItemAction::SystemCommand { .. }
+            | ItemAction::TriggerRebuildIndex
+            | ItemAction::ClearUnpinnedClipboard => "运行",
+            ItemAction::TriggerOnlineTranslate { .. } | ItemAction::OcrClipboardImage { .. } => {
+                "翻译"
+            }
+            ItemAction::ConvertFiles { .. } => "转换",
+            ItemAction::SwitchWindow { .. } => "切换",
+            ItemAction::KillProcess { .. } => "结束",
+            ItemAction::StartTimer { .. } => "开始",
+            ItemAction::CancelTimer(_) => "取消",
+            ItemAction::SwitchMode { .. } | ItemAction::PrefillInput(_) => "选用",
+            ItemAction::SaveCustomCommand(_) => "保存",
+            ItemAction::DeleteCustomCommand(_) => "删除",
+        }
+    }
+
+    /// 是否存在可在选中行内部展开的次级元数据
+    pub fn has_expandable_subtitle(&self) -> bool {
+        !self.subtitle.trim().is_empty()
+    }
 }
 
 /// 尝试将输入开头识别为已注册前缀指令（例如 `"=128*4"` → `(Calc, "128*4")`，`"f 报告"` → `(Files, "报告")`）
@@ -363,10 +448,10 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
         SearchMode::Global => {}
     }
 
-    // 全局空态：若有最近 10 秒剪贴板智能上下文建议，立即呈现顶置快捷卡片
+    // 全局空态：按「10 秒剪贴板智能建议 → 最近剪贴板 → 高频应用」呈现紧凑自解释推荐流（0 磁盘 I/O）
     if trimmed.is_empty() {
         return FastSearchResult {
-            items: build_recent_context_items(ctx.recent_context, ctx.offline_dict),
+            items: build_empty_global_feed(ctx),
             need_file_supplement: false,
         };
     }
@@ -540,6 +625,82 @@ pub fn run_search_fast(mode: SearchMode, query: &str, ctx: &SearchContext<'_>) -
         items: results,
         need_file_supplement,
     }
+}
+
+/// 空输入全局推荐流（0 磁盘 I/O）：10 秒内剪贴板智能建议 → 最近 1~2 条剪贴板 → 高频应用（上限 5 条）
+fn build_empty_global_feed(ctx: &SearchContext<'_>) -> Vec<SearchItem> {
+    const EMPTY_FEED_CAP: usize = 5;
+    let mut items = build_recent_context_items(ctx.recent_context, ctx.offline_dict);
+    if items.len() >= EMPTY_FEED_CAP {
+        items.truncate(EMPTY_FEED_CAP);
+        return items;
+    }
+
+    // 1. 补充最近 1~2 条剪贴板历史（若与智能建议重复则跳过，保证零信息冗余）
+    let clip_budget = (EMPTY_FEED_CAP - items.len()).min(2);
+    if clip_budget > 0 && !ctx.clipboard_items.is_empty() {
+        let recent_clips = query_clipboard_items("", ctx.clipboard_items, clip_budget);
+        for clip in recent_clips {
+            if !items.iter().any(|existing| existing.id == clip.id) {
+                items.push(clip);
+            }
+            if items.len() >= EMPTY_FEED_CAP {
+                return items;
+            }
+        }
+    }
+
+    // 2. 剩余槽位按全局 Frecency 高频排序补齐常用应用（无记录时保留初始扫描前几项）
+    let app_budget = EMPTY_FEED_CAP.saturating_sub(items.len());
+    if app_budget > 0 && !ctx.apps.is_empty() {
+        let mut ranked_apps: Vec<(i32, usize, &AppEntry)> = ctx
+            .apps
+            .iter()
+            .enumerate()
+            .map(|(idx, app)| (ctx.frecency.get(&app.id).copied().unwrap_or(0), idx, app))
+            .collect();
+        ranked_apps.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (bonus, _, app) in ranked_apps.into_iter().take(app_budget) {
+            let sub_actions = match &app.launch {
+                AppLaunchTarget::Path(p) => vec![
+                    SubActionItem {
+                        label: "打开".to_string(),
+                        action: SubActionKind::OpenDefault,
+                    },
+                    SubActionItem {
+                        label: "定位文件夹".to_string(),
+                        action: SubActionKind::RevealInExplorer(p.clone()),
+                    },
+                    SubActionItem {
+                        label: "复制路径".to_string(),
+                        action: SubActionKind::CopyPath(p.display().to_string()),
+                    },
+                    SubActionItem {
+                        label: "管理员运行".to_string(),
+                        action: SubActionKind::RunAsAdmin(p.clone()),
+                    },
+                ],
+                AppLaunchTarget::UwpAumid(_) => vec![SubActionItem {
+                    label: "打开".to_string(),
+                    action: SubActionKind::OpenDefault,
+                }],
+            };
+            items.push(SearchItem {
+                id: app.id.clone(),
+                title: app.name.clone(),
+                subtitle: app.subtitle.clone(),
+                tag: "常用".to_string(),
+                score: 400 + bonus,
+                color_rgba: None,
+                pinned: false,
+                action: ItemAction::LaunchApp(app.launch.clone()),
+                sub_actions,
+            });
+        }
+    }
+
+    items
 }
 
 /// 阶段 2：可随时中断的全盘文件检索补充，与阶段 1 结果合并重排
@@ -1446,5 +1607,52 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.action, ItemAction::OpenQuickNoteFile))
         );
+    }
+
+    #[test]
+    fn empty_global_query_should_surface_self_explanatory_feed() {
+        let rates = RateTable::default();
+        let apps = vec![
+            AppEntry::new(
+                "app:notepad".into(),
+                "记事本".into(),
+                "系统工具".into(),
+                AppLaunchTarget::Path(PathBuf::from(r"C:\Windows\notepad.exe")),
+            ),
+            AppEntry::new(
+                "app:vscode".into(),
+                "Visual Studio Code".into(),
+                "编辑器".into(),
+                AppLaunchTarget::Path(PathBuf::from(r"C:\Code.exe")),
+            ),
+        ];
+        let mut frec = HashMap::new();
+        frec.insert("app:vscode".into(), 600);
+
+        let clips = vec![ClipRecord {
+            id: 1,
+            kind: ClipKind::Color,
+            text_content: Some("#1A6CF5".into()),
+            preview_text: "#1A6CF5".into(),
+            image_path: None,
+            color_hex: Some("#1A6CF5".into()),
+            pinned: false,
+        }];
+        let suggestion = ContextSuggestion::MathResult {
+            expr: "12 * 8".into(),
+            result: "96".into(),
+        };
+
+        let mut ctx = base_ctx(&apps, &rates, &frec);
+        ctx.clipboard_items = &clips;
+        ctx.recent_context = Some(&suggestion);
+
+        let feed = run_search(SearchMode::Global, "", &ctx);
+        assert!(!feed.is_empty() && feed.len() <= 5);
+        // 第 1 条为 10 秒内剪贴板智能建议，随后是最近剪贴板色块，再是高频应用（VS Code 排在记事本之前）
+        assert_eq!(feed[0].id, "ctx:math");
+        assert_eq!(feed[1].id, "clip:1");
+        assert_eq!(feed[2].id, "app:vscode");
+        assert_eq!(feed[3].id, "app:notepad");
     }
 }
